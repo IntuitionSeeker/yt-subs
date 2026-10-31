@@ -4313,18 +4313,39 @@ def test_correction_normalize_whitelist(monkeypatch):
     rules_used = [c["rule"] for c in res["changes"]]
     assert rules_used == ["normalize/entity", "normalize/speaker", "normalize/soundtag"]
     assert all(c["stage"] == "A" for c in res["changes"])
-    # 짧은 큐에서 노이즈 3종을 한꺼번에 걷어내면 길이 변화율 상한에 걸려 **원복**된다.
-    # A도 FR40.10의 검증을 똑같이 받기 때문이며(FR40.7), 결과는 "미교정"이라 안전하다.
-    # 실데이터 561편에서 이 경로가 50큐 발생했다(전부 `length_delta`).
+    # 짧은 큐에서 노이즈 3종을 한꺼번에 걷어내도 **원복되지 않는다**(v5.14, DQ-73) — 길이·숫자·URL
+    # 검사(FR40.10ⓑ~ⓓ)는 C 치환에만 적용한다. A는 열거 토큰의 삭제·복원뿐이라 그 검사는 오탐만
+    # 냈다(실측 원복 1,008큐 중 1,003큐가 A — `<b>` 영상은 408/408큐가 전부 원복돼 교정 0이었다).
     short = "1\n00:00:01,000 --> 00:00:03,000\n[음악]\n&gt;&gt; 어서 오세요.\n"
     res_short = corrector.correct_text(short, [], fixed=())
-    assert res_short["changed"] == 0 and res_short["reverted"] == 1
-    assert {c["reason"] for c in res_short["changes"] if c["status"] == "reverted"} \
-        == {f"length_delta>{corrector.MAX_LEN_DELTA}"}
+    assert res_short["changed"] == 1 and res_short["reverted"] == 0
+    assert _cue_text(res_short["srt"], 1) == "어서 오세요."
+    # 같은 큐에서 C 치환이 길이 상한을 넘으면 **C만** 물러나고 A 결과는 남는다
+    import glossary
+    long_rule = glossary.Rule(canonical="A" * 60, domain="t",
+                              variants=(glossary.Variant(text="레그", word_exact=True),))
+    both = "1\n00:00:01,000 --> 00:00:03,000\n&gt;&gt; 레그 이야기를 합니다.\n"
+    res_both = corrector.correct_text(both, [long_rule], fixed=())
+    assert _cue_text(res_both["srt"], 1) == "레그 이야기를 합니다." and res_both["reverted"] == 1
+    assert {(c["stage"], c["status"]) for c in res_both["changes"]} \
+        == {("A", "applied"), ("C", "reverted")}
+    assert res_both["changed_a"] == 1 and res_both["changed_c"] == 0
     # 큐가 사라지거나 병합되지 않는다 · 결과가 빈 문자열이 되는 큐는 **원본을 유지**한다
     only_tag = "1\n00:00:01,000 --> 00:00:02,000\n[음악]\n"
     res2 = corrector.correct_text(only_tag, [], fixed=())
     assert _cue_text(res2["srt"], 1) == "[음악]" and res2["changed"] == 0
+    # ⓓ 인라인 서식 태그(v5.14, FR40.7ⓓ) — 열거된 `<b>`·`<font>`만 지우고 열거 밖 `<주식>`·`<br>`은 남는다.
+    # 실측: thoughtsbrewingllc 1편이 408/408큐 `&lt;b&gt;…&lt;/b&gt;`였고 `parse_srt`는 태그를 벗기지
+    # 않아 복원만 하면 `<b>`가 인덱스 청크에 실린다. 엔티티 복원 **직후**에 돌아야 한다.
+    pad = " 이 문장은 길이 변화율 상한에 걸리지 않도록 충분히 길게 이어 쓴 설명문입니다" * 2
+    tagged = ("1\n00:00:01,000 --> 00:00:05,000\n"
+              "&lt;b&gt;굵게 적힌 문장이고&lt;/b&gt; <font color=\"#fff\">색이 있는 말</font> "
+              "그리고 <주식> 표기와 <br> 토큰은 그대로" + pad + "\n")
+    res3 = corrector.correct_text(tagged, [], fixed=())
+    assert _cue_text(res3["srt"], 1) == ("굵게 적힌 문장이고 색이 있는 말 그리고 <주식> 표기와 "
+                                         "<br> 토큰은 그대로" + pad), _cue_text(res3["srt"], 1)
+    assert [c["rule"] for c in res3["changes"]] == ["normalize/entity", "normalize/tag"]
+    assert res3["changed"] == 1 and res3["changed_a"] == 1 and res3["changed_c"] == 0
 
 
 def test_correction_reverts_forbidden_changes(monkeypatch):
@@ -4402,6 +4423,53 @@ def test_correction_file_circuit_breaker(monkeypatch, tmp_path):
     plan = corrector.correct_channel("회로차단채널", apply=True, rules=[rule])
     assert plan["totals"]["held"] == 1 and plan["totals"]["corrected"] == 0
     assert not (ch / "fix").exists(), "hold인데 교정본을 썼다"
+
+
+def test_correction_circuit_breaker_counts_c_only(monkeypatch, tmp_path):
+    """ⓖ' 회로차단은 **C 변경 큐만** 센다 — A 정규화만으로 큐 전부가 바뀐 파일은 hold가 아니다
+    (FR40.10·DQ-73, v5.14).
+
+    실측 2026-10-31(`_workspace/48`): hold 34편 중 31편이 `&gt;&gt;` 화자 마커·`[음악]`만으로
+    5% 상한을 넘었고, 그 파일들이 바로 `txt/`·청크에 `&gt;&gt;` 리터럴을 싣고 있던 파일이다 —
+    회로차단이 정규화가 가장 필요한 파일을 골라 막는 역선택이었다.
+    """
+    import corrector, glossary
+    rule = glossary.Rule(canonical="RAG", domain="t",
+                         variants=(glossary.Variant(text="레그", word_exact=True),))
+
+    def cue(i, text):
+        return f"{i}\n00:00:{i:02d},000 --> 00:00:{i + 1:02d},000\n{text}\n"
+
+    # 40큐 전부에 화자 마커 — A 변경 40 · C 변경 0 → hold 아님 (구 규칙에서는 40 > 10 으로 hold)
+    a_only = "\n".join(cue(i, f"&gt;&gt; {i}번째 큐이고 평범한 이야기를 계속 합니다")
+                       for i in range(1, 41))
+    res = corrector.correct_text(a_only, [rule], fixed=())
+    assert res["held"] is False and res["changed"] == 40
+    assert res["changed_a"] == 40 and res["changed_c"] == 0
+
+    # 같은 파일에서 C 변경 10큐(= 상한)는 통과, 11큐는 hold — A 40큐는 계수에 들지 않는다
+    def mixed(n_c):
+        return "\n".join(cue(i, f"&gt;&gt; {i}번째 큐이고 {'레그' if i <= n_c else '얘기'} "
+                                 f"이야기를 계속 합니다") for i in range(1, 41))
+    ok = corrector.correct_text(mixed(10), [rule], fixed=())
+    assert ok["held"] is False and ok["changed_c"] == 10 and ok["changed_a"] == 40
+    bad = corrector.correct_text(mixed(11), [rule], fixed=())
+    assert bad["held"] is True and bad["changed_c"] == 11
+    assert "C 변경 큐 11개" in bad["reason"] and "A 변경 40개" in bad["reason"]
+
+    # 임계 — 비율 10% · 바닥 10 · 절대 200 (값은 corrector 상단 상수 1곳)
+    assert corrector._change_limit(40) == 10 and corrector._change_limit(200) == 20
+    assert corrector._change_limit(10_000) == 200
+
+    # A만 바뀐 파일은 `--apply`에서 교정본이 **생긴다** (hold가 아니므로)
+    out = _isolate(tmp_path, monkeypatch)
+    ch = out / "뉴스형채널"
+    (ch / "srt").mkdir(parents=True)
+    (ch / "srt" / "news1.srt").write_text(a_only, encoding="utf-8")
+    plan = corrector.correct_channel("뉴스형채널", apply=True, rules=[rule])
+    assert plan["totals"]["held"] == 0 and plan["totals"]["corrected"] == 1
+    assert plan["files"][0]["changed_a"] == 40 and plan["files"][0]["changed_c"] == 0
+    assert "&gt;&gt;" not in (ch / "fix" / "srt" / "news1.srt").read_text(encoding="utf-8")
 
 
 def test_correction_is_deterministic(monkeypatch):
@@ -4620,7 +4688,7 @@ def test_correction_outputs_and_change_log(tmp_path, monkeypatch):
     assert set(state) == {"V1"}
     assert set(state["V1"]) == {"src_sha256", "rules_sha256", "engine_version",
                                 "applied_at", "changes", "reverted", "excluded"}
-    assert state["V1"]["changes"] == 9 and state["V1"]["engine_version"] == 1
+    assert state["V1"]["changes"] == 9 and state["V1"]["engine_version"] == corrector.ENGINE_VERSION
     # `meta/*.json`·`state.json`(추출 상태)은 손대지 않는다 (FR40.24ⓔ)
     meta = json.loads((ch / "meta" / "V1.json").read_text(encoding="utf-8"))
     assert set(meta) == {"id", "title", "upload_date"}

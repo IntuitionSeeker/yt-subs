@@ -27,7 +27,7 @@ import subtitle_utils as su
 log = logging.getLogger("corrector")
 
 # ─── 엔진 상수 (C3 — 값은 이 한 곳에만 둔다) ─────────────────────────────────
-ENGINE_VERSION = 1
+ENGINE_VERSION = 2              # 2: 회로차단 C 전용 계수 + 인라인 태그 제거 (v5.14, DQ-73)
 
 WINDOW_SPAN = 2                 # 문장 창 = 앞뒤 N큐 (FR40.8 — 실측 큐 808/809 분리)
 WINDOW_MAX_CHARS = 600          # 창 길이 상한 (긴 큐에서 판정 문맥이 번지는 것 방지)
@@ -36,7 +36,10 @@ MAX_LEN_DELTA = 0.30            # 큐별 글자 수 변화율 상한 (FR40.10ⓑ
 LEN_DELTA_FLOOR = 12            # 짧은 큐 허용 절대치 — "레그를"(3자) → "RAG를"(5자)은
                                 # 비율로는 +66%다. 이 바닥이 없으면 정상 교정이 원복된다.
 
-FILE_CHANGE_RATIO_MAX = 0.05    # 파일 회로차단 — 변경 큐 비율 상한 (FR40.10)
+FILE_CHANGE_RATIO_MAX = 0.10    # 파일 회로차단 — **C 단계** 변경 큐 비율 상한 (FR40.10, DQ-73)
+                                # A 정규화 변경은 계수하지 않는다 — 실측 hold 34편 중 31편이
+                                # `&gt;&gt;`·`[음악]`만으로 5%를 넘어 정규화가 가장 필요한 파일이
+                                # 빠지는 역선택이었다. 5%→10%는 용어가 영상 주제인 3편(5.2~8.4%).
 FILE_CHANGE_ABS_MAX = 200       # 절대 상한
 FILE_CHANGE_FLOOR = 10          # 짧은 파일에서 비율만으로 걸리지 않게 하는 바닥
 
@@ -48,6 +51,9 @@ EXCLUDED_LOG_CAP = 200          # 배제 기록 상한(파일당) — 통계는 
 HTML_ENTITIES = (("&lt;", "<"), ("&gt;", ">"), ("&quot;", '"'), ("&#39;", "'"),
                  ("&apos;", "'"), ("&nbsp;", " "), ("&amp;", "&"))
 SOUND_TAGS = ("[음악]", "[박수]", "[웃음]", "[Music]", "[Applause]", "[Laughter]")
+# 인라인 서식 태그 (FR40.7ⓓ) — 열거된 이름만. `\b`가 있어 `<br>`·`<bold>`·`<주식>`은 불변.
+# 인덱스 청크 경로 `parse_srt`는 태그를 벗기지 않으므로 엔티티 복원만 하면 `<b>`가 청크에 실린다.
+_INLINE_TAG_RE = re.compile(r"</?(?:b|i|u|font)\b[^>]*>", re.IGNORECASE)
 
 _SPEAKER_RE = re.compile(r"\s*>>+\s*")
 _WS_RE = re.compile(r"[ \t]{2,}")
@@ -131,7 +137,8 @@ def _record(cue, stage, before, after, rule, status="applied", **extra) -> dict:
 
 
 def normalize(cues) -> tuple:
-    """A 단계 — HTML 엔티티 복원 · `>>` 화자 마커 정리 · **열거된 사운드 태그만** 제거.
+    """A 단계 — HTML 엔티티 복원 · 인라인 서식 태그 제거 · `>>` 화자 마커 정리 ·
+    **열거된 사운드 태그만** 제거.
 
     큐 삭제·병합·빈 큐 제거는 하지 않는다(타임스탬프 무손실). 정규화 결과가 빈 문자열이
     되는 큐는 **원본을 유지한다** — 빈 본문 큐를 만들면 큐 구조가 깨진다.
@@ -140,6 +147,7 @@ def normalize(cues) -> tuple:
     for cue in cues:
         new = cue.clone()
         for rule, fn in (("normalize/entity", _fix_entities),
+                         ("normalize/tag", _fix_tags),        # 엔티티 복원 직후 (FR40.7ⓓ)
                          ("normalize/speaker", _fix_speaker),
                          ("normalize/soundtag", _fix_soundtags)):
             before = new.text
@@ -158,6 +166,15 @@ def _fix_entities(text: str) -> str:
     for src, dst in HTML_ENTITIES:
         text = text.replace(src, dst)
     return text
+
+
+def _fix_tags(text: str) -> str:
+    if "<" not in text:
+        return text
+    new = _INLINE_TAG_RE.sub("", text)
+    if new == text:
+        return text
+    return _WS_RE.sub(" ", new).strip()
 
 
 def _fix_speaker(text: str) -> str:
@@ -318,27 +335,34 @@ def _violation(old: str, new: str, fixed) -> str:
     return ""
 
 
-def verify(orig_cues, new_cues, changes, fixed=()) -> int:
+def verify(orig_cues, new_cues, changes, fixed=(), base_cues=None) -> int:
     """⚠ 산출 직전 검증 — 위반한 **큐를 원복**하고 로그를 `reverted`로 바꾼다.
 
-    ⓐ 큐 수·타임스탬프 문자열 동일(위반은 구조 파괴이므로 `CorrectionError`)
-    ⓑ 큐별 글자 수 변화율 상한 ⓒ 숫자·URL·타임코드 불변 ⓓ `fixed`(확정 고유명사) 미변경.
+    ⓐ 큐 수·타임스탬프 문자열 동일(위반은 구조 파괴이므로 `CorrectionError`) — **원본 대비**
+    ⓑ 큐별 글자 수 변화율 상한 ⓒ 숫자·URL·타임코드 불변 ⓓ `fixed`(확정 고유명사) 미변경
+    — `base_cues`(A 정규화 결과) 대비. 즉 ⓑ~ⓓ는 **C 치환만** 본다(v5.14, DQ-73): A는 열거된
+    토큰의 삭제·복원뿐이라 이 검사는 구조상 오탐만 낸다(실측 원복 1,008큐 중 1,003큐가 A
+    `length_delta` — `<b>` 영상 408/408큐 포함). `base_cues=None`이면 원본 대비(구 동작).
+    원복은 `base`로 되돌리므로 A 변경은 남고 C 변경만 물러난다.
     """
     if len(orig_cues) != len(new_cues):
         raise CorrectionError(f"큐 수가 달라졌습니다: {len(orig_cues)} → {len(new_cues)}")
+    base_cues = orig_cues if base_cues is None else base_cues
+    exempt_a = base_cues is not orig_cues
     reverted = 0
-    for i, (old, new) in enumerate(zip(orig_cues, new_cues)):
+    for old, base, new in zip(orig_cues, base_cues, new_cues):
         if old.time != new.time or old.num_raw != new.num_raw:
             raise CorrectionError(f"큐 {old.number}의 타임스탬프가 변했습니다.")
-        if old.text == new.text:
+        if base.text == new.text:
             continue
-        reason = _violation(old.text, new.text, fixed)
+        reason = _violation(base.text, new.text, fixed)
         if not reason:
             continue
-        new.text = old.text                       # 원복
+        new.text = base.text                      # 원복 (A 결과까지만)
         reverted += 1
         for rec in changes:
-            if rec["cue"] == old.number and rec["status"] == "applied":
+            if rec["cue"] == old.number and rec["status"] == "applied" \
+                    and not (exempt_a and rec["stage"] == "A"):
                 rec["status"] = "reverted"
                 rec["reason"] = reason
     return reverted
@@ -346,7 +370,8 @@ def verify(orig_cues, new_cues, changes, fixed=()) -> int:
 
 # ─── 채널 1개 교정 (FR40.10·40.14) ───────────────────────────────────────────
 def _change_limit(n_cues: int) -> int:
-    """파일 회로차단 임계 — 잘못된 광역 규칙 하나가 코퍼스를 한 번에 망치는 것을 막는다."""
+    """파일 회로차단 임계 — 잘못된 광역 규칙 하나가 코퍼스를 한 번에 망치는 것을 막는다.
+    비교 대상은 **C 단계 변경 큐**(`changed_c`)뿐이다(DQ-73)."""
     return min(FILE_CHANGE_ABS_MAX,
                max(FILE_CHANGE_FLOOR, math.ceil(FILE_CHANGE_RATIO_MAX * n_cues)))
 
@@ -354,32 +379,47 @@ def _change_limit(n_cues: int) -> int:
 def correct_text(srt_text: str, rules, fixed=()) -> dict:
     """SRT 문자열 1개 → 교정 결과(쓰기 없음). A → 창 → C → E 순서.
 
-    반환: `{srt, cues, changed, reverted, applied, excluded, changes, stats, held, reason}`
+    반환: `{srt, cues, changed, changed_a, changed_c, reverted, applied, excluded, changes,
+           stats, held, reason}` — `changed`는 최종 본문이 원본과 다른 큐 수, `changed_a`는
+    그중 A 정규화가 손댄 큐, `changed_c`는 그중 C 치환이 손댄 큐(한 큐가 양쪽에 들 수 있다).
+    원복은 C 변경만 물러나므로(A 면제) 원복된 큐의 A 변경은 `changed_a`에 남는다.
+    회로차단은 `changed_c`만 본다(FR40.10, DQ-73).
     """
     orig = parse_cues(srt_text)
     if not orig:
-        return {"srt": srt_text, "cues": 0, "changed": 0, "reverted": 0,
-                "applied": 0, "excluded": 0, "changes": [], "stats": {},
-                "held": False, "reason": ""}
+        return {"srt": srt_text, "cues": 0, "changed": 0, "changed_a": 0,
+                "changed_c": 0, "reverted": 0, "applied": 0, "excluded": 0,
+                "changes": [], "stats": {}, "held": False, "reason": ""}
     stage_a, a_changes = normalize(orig)
     wins = windows(stage_a)
     stage_c, c_changes, stats = apply_rules(stage_a, rules, wins=wins)
     changes = a_changes + c_changes
-    reverted = verify(orig, stage_c, changes, fixed=fixed)
+    reverted = verify(orig, stage_c, changes, fixed=fixed, base_cues=stage_a)
     # 원복된 큐의 적용 건수는 규칙 통계에서도 빼야 한다 — `applied == 0`이 죽은 규칙
     # 판정의 유일한 근거이므로(FR40.21ⓑ) 원복분을 남기면 규칙이 살아 있는 것처럼 보인다.
     for rec in changes:
         if rec["status"] == "reverted" and rec["rule"] in stats:
             stats[rec["rule"]]["applied"] -= 1
-    changed = sum(1 for o, n in zip(orig, stage_c) if o.text != n.text)
+    # 원복된 큐는 최종 == 원본이라 어느 계수에도 들지 않는다.
+    changed = changed_a = changed_c = 0
+    for o, a, n in zip(orig, stage_a, stage_c):
+        if o.text == n.text:
+            continue
+        changed += 1
+        if a.text != o.text:
+            changed_a += 1
+        if n.text != a.text:
+            changed_c += 1
     limit = _change_limit(len(orig))
     held, reason = False, ""
-    if changed > limit:
+    if changed_c > limit:                        # A 변경은 계수 제외 (DQ-73)
         held = True
-        reason = f"회로차단: 변경 큐 {changed}개 > 상한 {limit}개 (큐 {len(orig)})"
+        reason = (f"회로차단: C 변경 큐 {changed_c}개 > 상한 {limit}개 "
+                  f"(큐 {len(orig)}, A 변경 {changed_a}개)")
     applied = sum(1 for c in changes if c["status"] == "applied")
     excluded = sum(1 for c in changes if c["status"] == "excluded")
     return {"srt": render_cues(stage_c), "cues": len(orig), "changed": changed,
+            "changed_a": changed_a, "changed_c": changed_c,
             "reverted": reverted, "applied": applied, "excluded": excluded,
             "changes": changes, "stats": stats, "held": held, "reason": reason}
 
@@ -436,7 +476,8 @@ def correct_channel(channel: str, apply: bool = False, rules=None, domains=None,
                 plan["rule_stats"][rid]["excluded"] += st["excluded"]
         if res["held"]:
             plan["holds"].append({"basename": basename, "reason": res["reason"],
-                                  "changed": res["changed"], "cues": res["cues"]})
+                                  "changed": res["changed"], "changed_a": res["changed_a"],
+                                  "changed_c": res["changed_c"], "cues": res["cues"]})
             plan["totals"]["held"] += 1
             continue
         if res["changed"] == 0:
@@ -445,7 +486,8 @@ def correct_channel(channel: str, apply: bool = False, rules=None, domains=None,
             continue
         chunks = len(su.chunk_by_srt(res["srt"]))
         plan["files"].append({"basename": basename, "cues": res["cues"],
-                              "changed": res["changed"], "applied": res["applied"],
+                              "changed": res["changed"], "changed_a": res["changed_a"],
+                              "changed_c": res["changed_c"], "applied": res["applied"],
                               "reverted": res["reverted"], "excluded": res["excluded"],
                               "chunks": chunks})
         plan["totals"]["corrected"] += 1

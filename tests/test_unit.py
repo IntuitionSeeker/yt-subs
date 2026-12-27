@@ -4951,3 +4951,74 @@ def test_frontend_consumes_correction_shape():
     kl = (Path(__file__).parent.parent / "kl_query.py").read_text(encoding="utf-8")
     for key in ('"corrected"', '"corrections"', '"correction_stale"'):
         assert key in kl, f"서버 응답 키 누락: {key}"
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# V-U41 — 자동 자막 원어 트랙(`-orig`) 우선 (FR13.8 · FR1.2, DQ-75)
+#
+# 2026-12-12 실측: yt-dlp가 `automatic_captions["ko"]`에 **번역 트랙**(`tlang=ko`)을,
+# 원본은 `ko-orig`에 둔다. YouTube는 번역 트랙 요청에만 즉시 429를 내므로(yt-dlp#13831)
+# 한국어 영상인데도 매 요청이 429였다 — 같은 쿠키·IP로 `ko-orig`는 200. 이 절은 그 선택
+# 순서를 고정한다: 수동(lang→en) → `<lang>-orig`(ko→en) → 어느 `*-orig` → 번역(최후).
+# ════════════════════════════════════════════════════════════════════════════
+def _pick(info, lang="ko"):
+    import extractor as ex
+    stub = ex.Extractor.__new__(ex.Extractor)   # __init__ 생략(디렉터리·레지스트리 불필요)
+    stub.lang = lang
+    return stub._pick_subtitle(info)
+
+
+def _track(url):
+    return [{"ext": "json3", "url": url + "&fmt=json3"}, {"ext": "vtt", "url": url + "&fmt=vtt"}]
+
+
+_TRANSLATED_KO = "https://yt/api/timedtext?v=x&lang=en&tlang=ko"
+_ORIG_KO = "https://yt/api/timedtext?v=x&lang=ko&kind=asr"
+_ORIG_EN = "https://yt/api/timedtext?v=x&lang=en&kind=asr"
+_ORIG_JA = "https://yt/api/timedtext?v=x&lang=ja&kind=asr"
+
+
+def test_pick_subtitle_prefers_orig_over_translated_same_lang():
+    """ⓐ `ko`·`ko-orig`가 함께 있으면 **원본**(`tlang` 없음)을 고른다 — 이 항목이 결함의 재현이다."""
+    info = {"subtitles": {}, "automatic_captions": {
+        "ko": _track(_TRANSLATED_KO), "ko-orig": _track(_ORIG_KO), "en": _track("https://yt/x?tlang=en")}}
+    url, kind = _pick(info)
+    assert kind == "auto" and url == _ORIG_KO + "&fmt=vtt"
+    assert "tlang=" not in url
+
+
+def test_pick_subtitle_manual_still_first():
+    """ⓑ 수동 자막 우선 규칙(FR1.2)은 그대로 — 원본 자동 자막이 있어도 수동이 이긴다."""
+    info = {"subtitles": {"ko": _track("https://yt/manual-ko")},
+            "automatic_captions": {"ko-orig": _track(_ORIG_KO), "ko": _track(_TRANSLATED_KO)}}
+    assert _pick(info) == ("https://yt/manual-ko&fmt=vtt", "manual")
+    # 수동 폴백 언어(en)도 원본 자동 자막보다 먼저
+    info["subtitles"] = {"en": _track("https://yt/manual-en")}
+    assert _pick(info) == ("https://yt/manual-en&fmt=vtt", "manual")
+
+
+def test_pick_subtitle_fallback_lang_orig_before_other_orig():
+    """ⓒ `ko-orig`가 없으면 `en-orig`, 그것도 없으면 **어느 원어든** 원본(결정적 순서)."""
+    info = {"subtitles": {}, "automatic_captions": {
+        "ja-orig": _track(_ORIG_JA), "en-orig": _track(_ORIG_EN), "ko": _track(_TRANSLATED_KO)}}
+    assert _pick(info) == (_ORIG_EN + "&fmt=vtt", "auto")
+    del info["automatic_captions"]["en-orig"]
+    assert _pick(info) == (_ORIG_JA + "&fmt=vtt", "auto"), "원어 불문 원본이 번역보다 먼저(DQ-75)"
+
+
+def test_pick_subtitle_translated_is_last_resort_and_none():
+    """ⓓ `-orig` 키가 전혀 없는 응답(구형 yt-dlp)은 기존처럼 `ko`→`en` — 호환 유지. 아무것도 없으면 none."""
+    info = {"subtitles": {}, "automatic_captions": {"en": _track("https://yt/en-only")}}
+    assert _pick(info) == ("https://yt/en-only&fmt=vtt", "auto")
+    assert _pick({"subtitles": {}, "automatic_captions": {}}) == (None, "none")
+    assert _pick({}) == (None, "none"), "키 자체가 없어도(None 포함) 예외 없이 none"
+    assert _pick({"subtitles": None, "automatic_captions": None}) == (None, "none")
+
+
+def test_pick_subtitle_live_shape_from_measurement():
+    """ⓔ 실측 응답 모양 고정 — `ko` URL에는 `tlang=`이 있고 `ko-orig`에는 없다는 전제를 테스트가 들고 있는다.
+
+    이 전제가 깨지면(yt-dlp가 키 규약을 또 바꾸면) 선택 규칙도 다시 봐야 하므로, 전제를 코드가 아니라
+    테스트에 적는다. `docs: _workspace/55_fr13_8_spec.md`.
+    """
+    assert "tlang=ko" in _TRANSLATED_KO and "tlang=" not in _ORIG_KO

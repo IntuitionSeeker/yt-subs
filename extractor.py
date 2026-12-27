@@ -229,13 +229,26 @@ class Extractor:
 
     # ── 자막 URL 선택 (수동 우선 → 자동) FR1.2 ────────────────────────────────
     def _pick_subtitle(self, info: dict):
-        subs = info.get("subtitles", {})
-        autos = info.get("automatic_captions", {})
-        for lang in (self.lang, config.FALLBACK_LANG):
-            if lang in subs and subs[lang]:
+        subs = info.get("subtitles") or {}
+        autos = info.get("automatic_captions") or {}
+        langs = (self.lang, config.FALLBACK_LANG)
+        for lang in langs:
+            if subs.get(lang):
                 return self._vtt_url(subs[lang]), "manual"
-        for lang in (self.lang, config.FALLBACK_LANG):
-            if lang in autos and autos[lang]:
+        # FR13.8 · DQ-75: 자동 자막은 **원어 트랙(`<lang>-orig`)** 을 먼저 고른다.
+        # yt-dlp(#15156 이후)는 `ko` 키에 **번역 트랙**(`tlang=ko`)을, 원본은 `ko-orig`에
+        # 둔다. YouTube는 번역 트랙 요청에만 즉시 429를 내므로(yt-dlp#13831) `ko`를
+        # 그대로 집으면 한국어 영상인데도 매번 429다(2026-12-12 실측: ko=429 · ko-orig=200).
+        for lang in langs:
+            if autos.get(f"{lang}-orig"):
+                return self._vtt_url(autos[f"{lang}-orig"]), "auto"
+        # 원어가 ko·en 둘 다 아니면 **어느 원어든 원본**(결정적 순서) — 번역보다 정확하고 429가 없다
+        for key in sorted(autos):
+            if key.endswith("-orig") and autos[key]:
+                return self._vtt_url(autos[key]), "auto"
+        # `-orig` 키가 전혀 없는 응답(구형 yt-dlp·수동 트랙만 있는 영상) 호환 — 번역 트랙은 최후
+        for lang in langs:
+            if autos.get(lang):
                 return self._vtt_url(autos[lang]), "auto"
         return None, "none"
 

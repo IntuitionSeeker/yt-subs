@@ -58,6 +58,10 @@ if [ -d "$FF_BASE" ]; then
     echo "▢ Firefox 쿠키 사용: $(basename "$FF_PROFILE")"
   fi
 fi
+# U17(ingest-kl ADR-0031): cookies.txt(전용 Chrome 내보내기)를 쓰려면 Firefox 마운트 생략 — YT_NO_FIREFOX=1 ./yt.sh serve --detach
+if [ "${YT_NO_FIREFOX:-0}" = "1" ] && [ ${#FF_OPT[@]} -gt 0 ]; then
+  FF_OPT=(); echo "▢ Firefox 쿠키 생략(YT_NO_FIREFOX=1) → cookies.txt 사용"
+fi
 
 # ── 쿠키 파일 마운트 (있을 때만, Firefox 없을 때 폴백) FR13.2 ──
 COOKIE_OPT=""

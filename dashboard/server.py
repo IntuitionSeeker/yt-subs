@@ -506,6 +506,9 @@ def delete_video(req: VideoDeleteRequest):
     # 남고, `correct --status`의 고아 보고가 정상 삭제로 오염된다.
     import corrector
     corrector.forget_video(req.channel, req.basename)
+    # 턴보 병합 산출물도 함께 (FR42.15) — 고아 병합본 방지
+    import merger
+    merger.forget_video(req.channel, req.basename)
 
     state = StateManager(req.channel)
     state.remove(video_id)
@@ -571,13 +574,15 @@ def _load_meta(channel: str, basename: str) -> dict:
 
 
 def _txt_source(channel: str, basename: str, variant: str = "fix"):
-    """자막 전문의 소스 선택 — `/subtitle`·`/export/markdown` **공용**. FR40.13·40.16
+    """자막 전문의 소스 선택 — `/subtitle`·`/export/markdown` **공용**. FR40.13·40.16·FR42.14
 
-    기본은 **교정본**이고 `variant=src`면 원본이다. 선택 규칙은 `corrector.pick_source`
-    한 곳에만 있다 — 두 곳에 규칙이 있으면 한쪽이 stale을 쓴다(DQ-68).
-    반환: `(경로, 실제 variant, 교정 건수)`. 경로 탈출은 원본·교정본 양쪽에서 재확인한다.
+    기본은 **교정본**이고 `variant=src`면 원본, `variant=merge`면 턴보 병합본(없으면 `fix`
+    규칙으로 폴백)이다. 선택 규칙은 `corrector.pick_source`·`merger.pick_merge` 한 곳씩에만
+    있다 — 두 곳에 규칙이 있으면 한쪽이 stale을 쓴다(DQ-68).
+    반환: `(경로, 실제 variant, 건수)`. 경로 탈출은 원본·교정본·병합본 모두에서 재확인한다.
     """
     import corrector
+    import merger
     base = config.channel_dir(channel).resolve()
     txt_dir = config.channel_subdirs(channel)["txt"].resolve()
     orig = (txt_dir / f"{basename}.txt").resolve()
@@ -585,6 +590,16 @@ def _txt_source(channel: str, basename: str, variant: str = "fix"):
         raise HTTPException(status_code=400, detail="잘못된 경로 파라미터입니다.")
     if variant == "src":
         return orig, "src", 0
+    if variant == "merge":
+        mp = merger.pick_merge(channel, basename, kind="txt")
+        if mp is not None:
+            mp = mp.resolve()
+            if not mp.is_relative_to(base):             # pragma: no cover - 방어
+                raise HTTPException(status_code=400, detail="잘못된 경로 파라미터입니다.")
+            st = merger.load_state(channel).get(basename) or {}
+            changes = int(st.get("rule", 0)) + int(st.get("llm", 0)) + int(st.get("both", 0))
+            return mp, "merge", changes
+        variant = "fix"                                  # 병합본 없음 → 기존 규칙
     picked = corrector.pick_source(channel, basename, kind="txt").resolve()
     if not picked.is_relative_to(base):                  # pragma: no cover - 방어
         raise HTTPException(status_code=400, detail="잘못된 경로 파라미터입니다.")
@@ -598,8 +613,9 @@ def _txt_source(channel: str, basename: str, variant: str = "fix"):
 def subtitle(channel: str, basename: str, variant: str = "fix"):
     """자막 전문(txt) + 챕터·원본 링크 반환. 경로 탈출 2중 검증. FR20.3·FR27.2·FR40.16
 
-    `variant`는 `fix`(기본 — 신선한 교정본이 있으면 그것) 또는 `src`(원본)다.
-    이 토글은 장식이 아니라 **사람이 오적용을 보는 유일한 창**이다(FR40.16).
+    `variant`는 `fix`(기본 — 신선한 교정본이 있으면 그것) · `src`(원본) · `merge`(턴보 병합본,
+    FR42.14 — 없으면 `fix` 규칙으로 폴백)다. 이 토글은 장식이 아니라 **사람이 오적용을 보는
+    유일한 창**이다(FR40.16·DQ-80).
     """
     _reject_path_traversal(channel, basename)
     path, used, changes = _txt_source(channel, basename, variant)
@@ -608,7 +624,8 @@ def subtitle(channel: str, basename: str, variant: str = "fix"):
     meta = _load_meta(channel, basename)
     return {"basename": basename, "text": path.read_text(encoding="utf-8"),
             "chapters": meta.get("chapters") or [],
-            "variant": used, "corrections": changes,
+            "variant": used, "corrections": changes if used == "fix" else 0,
+            "merge_changes": changes if used == "merge" else 0,
             "url": meta.get("webpage_url")}
 
 

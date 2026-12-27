@@ -11,3 +11,5 @@ uvicorn>=0.27.0
 pydantic>=2.0
 pytest>=8.0
 faster-whisper>=1.0.0
+# FR30.7 (DQ-82): faster-whisper 1.2.1 × PyAV>=16 → av.open(metadata_errors=) TypeError. 상류 수정 릴리스 후 제거
+av<16

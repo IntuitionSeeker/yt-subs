@@ -108,6 +108,11 @@
   .fixmark { color: var(--green); border: 1px solid var(--border);
     border-radius: 4px; padding: 0 5px; cursor: help; }
   .fixmark.stale { color: var(--warn); }
+  /* 턴보 병합 배지 (FR42.14) — 병합본은 열람 전용이라 색인에는 영향이 없다(DQ-80).
+     stale(골격 재추출)은 폴백하지 않고 경고색으로만 알린다(DQ-81) */
+  .mergemark { color: var(--accent); border: 1px solid var(--border);
+    border-radius: 4px; padding: 0 5px; cursor: help; }
+  .mergemark.stale { color: var(--warn); }
 
   .main { display: flex; flex-direction: column; overflow: hidden; }
   .main-head {
@@ -957,6 +962,20 @@ function fmtCorrection(v) {
   return (v.correction_stale ? "✎? " : "✎ ") + (v.corrections || 0);
 }
 
+/* 병합 배지 (FR42.14) */
+function fmtMerge(v) {
+  if (!v || !v.merged) return "";
+  return (v.merge_stale ? "🔀? " : "🔀 ") + (v.merge_changes || 0);
+}
+
+function mergeTitle(v) {
+  if (!v || !v.merged) return "";
+  return v.merge_stale
+    ? `턴보 전사 병합 ${v.merge_changes || 0}건 — 골격 자막이 재추출돼 낡은 병합본입니다. ` +
+      `열람은 되지만 다음 transcribe --engine turbo 에서 다시 대상이 됩니다`
+    : `턴보 전사 병합 ${v.merge_changes || 0}건 — 자막 상세에서 원본·교정본과 대조할 수 있습니다 (열람 전용)`;
+}
+
 function correctionTitle(v) {
   if (!v || !v.corrected) return "";
   return v.correction_stale
@@ -1110,6 +1129,8 @@ function renderLibList() {
           ? `<span class="origin" title="${esc(originTitle(v.origin))}">📍 ${esc(fmtOrigin(v.origin))}</span>` : ""}
         ${fmtCorrection(v)
           ? `<span class="fixmark${v.correction_stale ? " stale" : ""}" title="${esc(correctionTitle(v))}">${esc(fmtCorrection(v))}</span>` : ""}
+        ${fmtMerge(v)
+          ? `<span class="mergemark${v.merge_stale ? " stale" : ""}" title="${esc(mergeTitle(v))}">${esc(fmtMerge(v))}</span>` : ""}
         <a class="ext-link" href="${esc(v.url || '#')}" target="_blank">↗ 원본</a>
         <button class="icon-btn video-rename" title="제목 변경">✏️</button>
         <button class="icon-btn video-del" title="영상 삭제">🗑</button>
@@ -1121,7 +1142,18 @@ function renderLibList() {
 let libDetailText = null;
 let libDetailBasename = null;
 let libDetailChannel = null;
-let libDetailVariant = "fix";      // 자막 상세가 지금 보여 주는 것 (FR40.16)
+let libDetailVariant = "fix";      // 자막 상세가 지금 보여 주는 것 (FR40.16) — fix | src | merge (FR42.14)
+
+/* 다음 토글 상태 — 교정본 → 원본 → 병합본(있을 때만) → 교정본. 교정본이 없는 영상은
+   서버가 fix 요청에 원본을 주므로 "src ↔ merge" 둘만 돈다 */
+function nextVariant(cur, vid) {
+  const hasMerge = !!(vid && vid.merged);
+  const hasFix = !!(vid && vid.corrected);
+  if (cur === "fix")  return "src";
+  if (cur === "src")  return hasMerge ? "merge" : "fix";
+  return hasFix ? "fix" : "src";            // merge → 처음으로
+}
+const VARIANT_LABEL = { fix: "✎ 교정본", src: "📄 원본", merge: "🔀 병합본" };
 
 async function downloadMarkdown() {
   /* ⬇ MD — 서버 조립 markdown을 .md 파일로 저장 (FR28.2) */
@@ -1154,7 +1186,7 @@ async function showSubtitle(basename, el, variant) {
   panel.innerHTML = `<span class="spinner"></span>`;
   libDetailText = null;
   libDetailBasename = basename;
-  libDetailVariant = variant === "src" ? "src" : "fix";     // 기본 교정본 (FR40.16)
+  libDetailVariant = variant === "src" ? "src" : variant === "merge" ? "merge" : "fix";   // 기본 교정본 (FR40.16·FR42.14)
   // 폴더 병합 보기에서는 영상별 원채널로 조회 (FR25.5)
   const vid = libVideos.find(v => v.basename === basename) || {};
   const subCh = vid._ch || libChannel;
@@ -1163,8 +1195,8 @@ async function showSubtitle(basename, el, variant) {
                           `&basename=${encodeURIComponent(basename)}` +
                           `&variant=${libDetailVariant}`);
     if (!r.ok) throw new Error(r.status);
-    const { text, chapters, url, variant: served, corrections } = await r.json();
-    libDetailVariant = served === "src" ? "src" : "fix";
+    const { text, chapters, url, variant: served, corrections, merge_changes } = await r.json();
+    libDetailVariant = served === "src" ? "src" : served === "merge" ? "merge" : "fix";
     libDetailText = text;
     libDetailChannel = subCh;
     // 챕터 목록 (FR27.3) — 타임스탬프 새 탭 링크
@@ -1179,13 +1211,16 @@ async function showSubtitle(basename, el, variant) {
     // 원본↔교정 토글 — 교정본이 있을 때만 뜬다(없으면 비교할 것이 없다)
     // 전역 `libDetailBasename`을 다시 넘긴다 — 인용부호가 든 파일명을 HTML 속성에
     // 끼워 넣지 않는 것이 목적이다(esc로 덮을 수 없는 경로다).
-    const togHtml = vid.corrected
-      ? `<button class="copy-btn" onclick="showSubtitle(libDetailBasename, null, ` +
-        `'${libDetailVariant === "src" ? "fix" : "src"}')">` +
-        `${libDetailVariant === "src" ? "✎ 교정본" : "📄 원본"}</button>` : "";
-    const varHtml = vid.corrected
-      ? `<span class="fixmark${libDetailVariant === "src" ? " stale" : ""}">` +
-        `${libDetailVariant === "src" ? "원본" : `교정본 ${corrections || 0}건`}</span>` : "";
+    // 교정본·병합본 중 하나라도 있어야 비교할 것이 있다 (FR42.14 — 병합본 있으면 3상태 순환)
+    const nxt = nextVariant(libDetailVariant, vid);
+    const togHtml = (vid.corrected || vid.merged)
+      ? `<button class="copy-btn" onclick="showSubtitle(libDetailBasename, null, '${nxt}')">` +
+        `${VARIANT_LABEL[nxt]}</button>` : "";
+    const varHtml = libDetailVariant === "merge"
+      ? `<span class="mergemark${vid.merge_stale ? " stale" : ""}">병합본 ${merge_changes || 0}건${vid.merge_stale ? " (낡음)" : ""}</span>`
+      : (vid.corrected || vid.merged)
+        ? `<span class="fixmark${libDetailVariant === "src" ? " stale" : ""}">` +
+          `${libDetailVariant === "src" ? "원본" : `교정본 ${corrections || 0}건`}</span>` : "";
     panel.innerHTML = `<div class="lib-detail-actions">
         ${togHtml}
         <button class="copy-btn" onclick="downloadMarkdown()">⬇ MD</button>

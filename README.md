@@ -64,6 +64,7 @@ chmod +x yt.sh
 | `./yt.sh review [--llm]` | 자막 품질 검토 (규칙 기반 / LLM 포함) |
 | `./yt.sh reextract` | SUSPECT 영상 재추출 |
 | `./yt.sh transcribe [채널] [--limit N]` | 무자막 영상 Whisper 음성 전사 (폴백) |
+| `./yt.sh transcribe --engine turbo [채널] [--video ID] [--limit N] [--no-llm]` | 호스트 GPU(whisper.cpp large-v3-turbo) 전사 + 유튜브 자막과 비교 병합 — 병합본은 열람 전용 `merge/` (FR42) |
 | `./yt.sh index` | ChromaDB 인덱싱 |
 | `./yt.sh list` | 등록 채널 목록 |
 | `./yt.sh remove 채널` | 채널 등록 해제 |

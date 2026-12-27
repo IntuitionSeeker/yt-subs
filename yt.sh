@@ -18,6 +18,9 @@
 #                            (문서·코드 정합 감사 — 읽기 전용·output/ 불필요, FR38)
 #       ./yt.sh doctor [채널] [--json] [--strict] [--check ID]
 #                            (데이터 건전성 점검 — 읽기 전용 전수, FR38)
+#       ./yt.sh transcribe [채널] [--limit N]          (무자막 Whisper 전사 — 컨테이너 CPU, FR30)
+#       ./yt.sh transcribe --engine turbo [채널] [--video ID …] [--limit N] [--no-llm] [--keep-run] [--run ID]
+#                            (턴보 전사 3단 파이프 + 자막 비교 병합 — 호스트 whisper-cli·Metal, FR42)
 #       종료코드: 0 이상없음 / 1 경고만 / 2 오류 / 3 점검 자체 실패
 # ─────────────────────────────────────────────────────────────
 set -e
@@ -122,13 +125,72 @@ fi
 HF_CACHE="$HOME/.cache/huggingface"
 mkdir -p "$HF_CACHE"
 
-docker run "${RUN_OPTS[@]}" \
-  $PORT_OPT \
-  $COOKIE_OPT \
-  "${FF_OPT[@]}" \
-  -v "$DIR/output:/app/output" \
-  -v "$DIR/channels.yaml:/app/channels.yaml" \
-  -v "$DIR/glossary:/app/glossary" \
-  -v "$HF_CACHE:/root/.cache/huggingface" \
-  -e ANTHROPIC_API_KEY="${ANTHROPIC_API_KEY}" \
-  "$IMAGE" "${ARGS[@]}" "${EXTRA_ARGS[@]}"
+# 컨테이너 1회 실행 — 마운트 구성은 모든 명령이 이 한 곳을 공유한다
+run_container() {   # $1.. = 컨테이너 인자, RUN_OPTS는 호출 전에 설정
+  docker run "${RUN_OPTS[@]}" \
+    $PORT_OPT \
+    $COOKIE_OPT \
+    "${FF_OPT[@]}" \
+    -v "$DIR/output:/app/output" \
+    -v "$DIR/channels.yaml:/app/channels.yaml" \
+    -v "$DIR/glossary:/app/glossary" \
+    -v "$HF_CACHE:/root/.cache/huggingface" \
+    -e ANTHROPIC_API_KEY="${ANTHROPIC_API_KEY}" \
+    -e MERGE_LLM_MODEL="${MERGE_LLM_MODEL:-}" \
+    "$IMAGE" "$@"
+}
+
+# ── transcribe --engine turbo: 3단 CLI 파이프 (FR42.1, DQ-76) ──
+# ① 컨테이너 prepare(오디오→16kHz wav·manifest) → ② 호스트 whisper-cli(Metal GPU)
+# → ③ 컨테이너 ingest(1차 자막 저장 / 비교 병합). 어느 단이 실패하면 거기서 멈추고
+# run 디렉터리(output/.turbo/<run>)를 남긴다 — 재개는 `--run <ID>`.
+IS_TURBO=0; TURBO_RUN=""
+if [ "$1" = "transcribe" ]; then
+  prev=""
+  for a in "$@"; do
+    [ "$prev" = "--engine" ] && [ "$a" = "turbo" ] && IS_TURBO=1
+    [ "$prev" = "--run" ] && TURBO_RUN="$a"
+    prev="$a"
+  done
+fi
+if [ "$IS_TURBO" = "1" ]; then
+  set +e
+  RUN_OPTS=(--rm)                      # stdout을 읽어야 하므로 -t 없이
+  if [ ${#FF_OPT[@]} -gt 0 ]; then
+    # 카나리아 실측(2026-12-26): serve는 cookies.txt(YT_NO_FIREFOX=1)로 돌고 있는데 prepare가 낡은
+    # Firefox 프로필로 돌면 yt-dlp 쿠키 무효 경고가 공용 .cookie_status.json에 기록된다(FR19).
+    echo "⚠️ Firefox 프로필 쿠키로 오디오를 받습니다 — serve를 YT_NO_FIREFOX=1로 띄웠다면 같은 플래그로 실행하세요."
+  fi
+  if [ -z "$TURBO_RUN" ]; then
+    echo "▢ ① prepare (컨테이너: 오디오 다운로드 → 16kHz wav)"
+    PREP_LOG="$(mktemp)"
+    run_container "${ARGS[@]}" --stage prepare | tee "$PREP_LOG"
+    rc=${PIPESTATUS[0]}
+    TURBO_RUN="$(sed -n 's/^TURBO_RUN_ID=\([^ ]*\) ITEMS=.*/\1/p' "$PREP_LOG" | tail -1)"
+    ITEMS="$(sed -n 's/^TURBO_RUN_ID=[^ ]* ITEMS=\([0-9]*\).*/\1/p' "$PREP_LOG" | tail -1)"
+    rm -f "$PREP_LOG"
+    if [ "$rc" != "0" ] || [ -z "$TURBO_RUN" ]; then
+      echo "✗ prepare 실패 (rc=$rc) — 중단합니다."; exit 2
+    fi
+    if [ "${ITEMS:-0}" = "0" ]; then
+      echo "▢ 대상 영상 없음 — 종료"; rm -rf "$DIR/output/.turbo/$TURBO_RUN"; exit 0
+    fi
+  else
+    echo "▢ run 재개: $TURBO_RUN (prepare 생략)"
+  fi
+  RUN_DIR="$DIR/output/.turbo/$TURBO_RUN"
+  echo "▢ ② 호스트 전사 (whisper-cli · Metal): $RUN_DIR"
+  python3 -I "$DIR/host_turbo.py" "$RUN_DIR"
+  hrc=$?
+  if [ "$hrc" = "2" ]; then
+    echo "✗ 호스트 전사를 시작하지 못했습니다 — run 유지: $RUN_DIR (재개: ./yt.sh transcribe --engine turbo --run $TURBO_RUN)"
+    exit 2
+  fi
+  echo "▢ ③ ingest (컨테이너: 저장 · 비교 병합)"
+  run_container "${ARGS[@]}" --stage ingest --run "$TURBO_RUN"
+  irc=$?
+  [ "$hrc" != "0" ] && echo "⚠️ 호스트 전사 일부 실패 — run 유지됨: $RUN_DIR"
+  exit $irc
+fi
+
+run_container "${ARGS[@]}" "${EXTRA_ARGS[@]}"

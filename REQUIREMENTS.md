@@ -1,8 +1,8 @@
 # REQUIREMENTS — YouTube 자막 수집 · 지식층 파이프라인
 
-> **버전:** v5.16  
+> **버전:** v5.17  
 > **작성일:** 2026-08-09  
-> **연계 문서:** DESIGN.md v5.16  
+> **연계 문서:** DESIGN.md v5.17  
 > **주요 변경:** 쿠키/429 방어(FR13~14), 재생목록 카테고리(FR15), 라이브 추출(FR16),
 > 대시보드 추출 인터페이스·진행율·쿠키상태·라이브러리(FR17~20), 개발 거버넌스(NFR10)  
 > **v4.1 (FR17~20 백엔드 구현 확정 반영):** 조건 적용 순서·ⓐ"최신" 정의·ⓓ↔FR19.1 우선순위 비고(FR17.4),
@@ -38,6 +38,7 @@
 > **v5.14:** 자막 교정 회로차단 계수 범위 정정(FR40.7ⓓ·FR40.10, DQ-73) — 사전 확정 후 첫 전수 실측(2026-10-31, `_workspace/48_a1_hold_survey.md`)에서 hold 34편 중 **31편이 A 정규화만으로** 상한(5%)을 넘었다(`&gt;&gt;` 화자 마커가 모든 발화 큐에 붙는 뉴스형 자막 24편 · `[음악]` 다수 4편 · 혼합 3편). `&gt;&gt;` 포함 56편 중 28편이 hold·28편이 통과였고 둘을 가른 것은 품질이 아니라 **마커 밀도(채널 자막 스타일)**라, 정규화가 가장 필요한 파일(`txt/`·청크에 `&gt;&gt;` 리터럴 184회)이 정규화에서 빠지는 **역선택**이었다. 회로차단은 "잘못된 광역 **규칙**"을 막는 장치이므로 **C 단계 변경 큐만** 세고, C 전용 hold 3편(용어가 영상 주제 — 5.2~8.4%, 원복·배제 0)을 위해 상한을 **10%**로 올린다(통과 179편의 변경 비율 90p 2.7%). A 화이트리스트에 **인라인 서식 태그 제거**를 더한다 — `&lt;b&gt;`를 복원만 하면 `<b>`가 되고 인덱스 청크 경로 `parse_srt`는 태그를 벗기지 않는다(실측 1편 408/408큐). 같은 이유로 큐 단위 검증 ⓑ~ⓓ도 **C 치환에만** 적용한다(A에 적용하면 `<b>` 영상 408/408큐가 길이 검사로 전부 원복돼 태그 제거가 무효 — 실측 원복 1,008큐 중 1,003큐가 A). `ENGINE_VERSION` 2 — 기존 교정본은 stale → 원본 폴백이며 `correct --apply` 재실행으로 복구(바이트 동일 산출이라 FR33 증분 재임베딩 0). 검증은 V-U39 보강(번호 신설 없음)
 > **v5.15:** 채널 목록 표 전환 · 열 정렬 · 목록 스크롤(FR41) — 채널 338개(미분류 240) 실측에서 라이브러리 채널 카드 영역이 100vh·overflow hidden 레이아웃 밖으로 넘쳐 **폴더 섹션·필터 줄·영상 목록이 잘려 도달 불가**였다(2026-11-22 사용자 보고 — 방금 추출한 채널을 라이브러리에서 찾지 못함). 목록 컨테이너에 자체 스크롤을 주고(FR41.1), 라이브러리·추출 탭 채널 목록을 카드에서 **표 행**으로 바꾼다(FR41.2 — 열은 기존 카드 정보 그대로 + **최근 추출일** 열 신설). 머리글 클릭 **열 정렬**(FR41.3, 빈 값은 끝·탭별 세션 유지·기본은 등록 순). 폴더 섹션·접기·전체 보기(FR25.4·25.9)는 **유지**하고 섹션마다 표를 둔다(DQ-74). 백엔드 무변경(`GET /channels/stats`가 `last_extracted`를 이미 준다). 검증 V-D25  
 > **v5.16 (버그 수정):** 자동 자막 **원어 트랙(`-orig`) 우선**(FR13.8·FR1.2 비고·DQ-75) — yt-dlp(#15156 이후)가 `automatic_captions["ko"]`에 **번역 트랙**(`tlang=ko`)을, 원본은 `ko-orig`에 두는데 `_pick_subtitle`이 `ko`를 그대로 집어 **한국어 영상인데도 매 요청이 429**였다(2026-12-06~12 매일, 12-09 회로차단·15채널 건너뜀). YouTube는 번역 트랙 요청에만 즉시 429를 낸다(yt-dlp#13831) — 실측 2026-12-12: 같은 쿠키·IP로 `ko`=429·`ko-orig`=200(WEBVTT 102KB), 쿠키 제거·yt-dlp 2026.12.06 재빌드·3일 냉각은 모두 무효. 선택 순서를 수동(lang→en) → `<lang>-orig`(ko→en) → **어느 `*-orig`든** → 번역(최후 호환)으로 고정. 백엔드 1함수·백필 없음. 검증 V-U41·V-D26  
+> **v5.17 (FR42 — 턴보 전사 · 자막 비교 병합 + FR30.7 결함 수정):** `./yt.sh transcribe --engine turbo`가 **컨테이너 prepare(오디오→16kHz WAV·매니페스트) → 호스트 `host_turbo.py`(whisper.cpp `whisper-cli`, Metal GPU, large-v3-turbo) → 컨테이너 ingest** 3단 CLI 파이프로 돈다(DQ-76). 무자막 영상은 1차 자막으로 저장(FR30 경로 재사용), 자막 있는 영상은 **비교 병합**: 골격은 지금 보는 자막(교정본 우선·큐·타임스탬프 불변, DQ-77) · **시간 동기 스팬** 비교(DQ-78) · 규칙 선별 → 선별된 스팬만 LLM 판정 · **숫자 충돌은 결정적 양쪽 표기**(DQ-79) · 검증·회로차단 · 산출은 채널 안 `merge/` 하나. 병합본은 **열람 전용**(`/subtitle?variant=merge`·라이브러리 3상태 토글, 인덱스·`get_full` 무변경, DQ-80) · stale은 폴백 대신 배지(DQ-81). 동반 결함 수정 FR30.7 — faster-whisper 1.2.1이 PyAV 19에서 즉시 실패(`metadata_errors`) → `av<16` 핀(DQ-82). 검증 V-U42~44·V-D27.
 
 > **범위:** 채널 관리 → 자막 추출 → 메타데이터 수집 → 품질 검토 → 지식층 인덱싱 → 질의·대시보드
 
@@ -462,6 +463,7 @@
 | FR30.4 | 모델: `WHISPER_MODEL` 환경변수(기본 `small`), CPU int8. 모델은 HF 캐시(기존 마운트)에 1회 다운로드. faster-whisper는 requirements에 추가 | 필수 |
 | FR30.5 | 대시보드 통합(작업 큐·진행율)은 v3 범위 외 — CLI 전용. 전사는 영상당 수 분 소요될 수 있음(명시) | 명시 |
 | FR30.6 | 진행률 노출 — faster-whisper 세그먼트 스트림을 통과시키며 `end/info.duration`으로 0~100%를 계산해 10% 단위로 CLI 로그(`… 전사 40% (3:12 / 8:02)`)에 남긴다. `Transcriber.run/transcribe_video(on_progress=)` 콜백으로도 흘려 후속 대시보드 통합의 접점을 남긴다(통합 자체는 FR30.5 유지). 세그먼트는 **1회만 소비**한다(지연 생성자 — 재순회 시 재전사·빈 결과). `info.duration`을 모르면 로그 생략, 전사는 정상 진행 | 필수 |
+| FR30.7 | **결함 수정(v5.17)** — faster-whisper 1.2.1은 PyAV ≥ 16에서 `av.open(..., metadata_errors=)` 인자가 사라져 **모든 전사가 `TypeError`로 즉시 실패**한다(컨테이너 실측 av 19.0.2). `requirements.txt`에 **`av<16`** 핀(15.1.0). 상류(main)에 수정이 있으나 미릴리스 — 릴리스 후 핀 제거는 NEXT_TODO. `--engine turbo`(FR42)는 이 경로를 쓰지 않는다 | 필수 |
 
 ### FR31 — 이름 변경 (신규, v3)
 
@@ -846,6 +848,31 @@ RSS 감지(FR29) → 그룹 추출 워커(FR24·FR34의 `_run_grouped`) → 진�
 
 ---
 
+### FR42 — 턴보 전사(호스트 GPU) · 유튜브 자막 ↔ 전사 비교 병합 (신규, v4)
+
+**목적은 자동 자막(코퍼스 3,632/3,939편)의 STT 오류를 더 좋은 전사(whisper large-v3-turbo)로 바로잡되, 원본과 사용자의 통제를 잃지 않는 것이다.**
+전제 실측(2026-12-26): Docker Desktop(macOS)은 Metal GPU를 컨테이너에 노출하지 않는다 → 전사는 **호스트** `whisper-cli`(whisper.cpp 1.9.5, Metal 기본)에서 돌고,
+그 바이너리는 **flac·mp3·ogg·wav만** 읽으며(m4a 실패 실측) 호스트에는 yt-dlp가 없다 → 다운로드·변환은 컨테이너가 한다. 자동 자막 큐는 2~3초·문장 중간 절단이라 큐 단위 비교는 성립하지 않는다.
+
+| ID | 요구사항 | 우선순위 |
+|----|---------|---------|
+| FR42.1 | **CLI 파이프** — `./yt.sh transcribe --engine turbo [채널] [--video ID …] [--limit N] [--no-llm] [--keep-run] [--run ID]`. `--engine` 기본값은 `faster`(FR30 그대로). turbo면 `yt.sh`가 ① 컨테이너 `prepare` → ② 호스트 `host_turbo.py` → ③ 컨테이너 `ingest`를 **순서대로** 실행하고, 어느 단이 실패하면 거기서 멈추고 run 디렉터리를 남긴다(`--run ID`로 재개). 호스트 상주 서비스·포트는 두지 않는다(DQ-76) | 필수 |
+| FR42.2 | **대상 선정** — 채널 지정 시 ⓐ state `sub_type=none`(무자막) 전부 + ⓑ meta `sub_type ∈ {auto, whisper}` 중 **병합본이 없거나 stale인 것**, 최신순, `--limit` 기본 **10**. `manual`은 기본 제외(사람이 만든 자막이 STT보다 낫다). `--video ID`는 그 영상만(유형 불문). 채널 생략 시 `main.bulk_targets`(FR34.7) 순회 | 필수 |
+| FR42.3 | **prepare(컨테이너)** — `Extractor._ydl_opts` 재사용(쿠키·딜레이)으로 bestaudio 다운로드 → ffmpeg로 **16kHz mono WAV** → `output/.turbo/<run_id>/<vid>.wav` + `<vid>.info.json`(formats·thumbnails·captions를 뺀 info) + `manifest.json`(vid·channel·basename·lang·prompt·mode `primary|merge`). 영상 간 5초 휴식·429면 중단(FR30.2 동일). 사전 고정 용어(`corrector.fixed_terms`)를 whisper `--prompt`로 넘긴다 | 필수 |
+| FR42.4 | **host(호스트)** — `python3 -I host_turbo.py <run_dir>`(stdlib만). 항목마다 `whisper-cli -m $YT_WHISPER_MODEL -f <wav> -l <lang> --prompt … -osrt -oj -of <run_dir>/<vid> -np -ml 60 -sow`를 돌리고 소요·종료코드를 `host_result.json`에 기록. 환경변수 `YT_WHISPER_CLI`(기본 PATH의 `whisper-cli`)·`YT_WHISPER_MODEL`(기본 `~/models/whisper/ggml-large-v3-turbo.bin`)·`YT_WHISPER_THREADS`. 바이너리·모델이 없으면 **시작 전에** 명확히 종료 | 필수 |
+| FR42.5 | **ingest(컨테이너)** — `mode=primary`(무자막): 전사 SRT를 FR30과 같은 경로로 1차 자막 저장(`srt/`·`txt/`·meta `sub_type="whisper"`·origin `transcribe`·state·extract_log). `mode=merge`: FR42.6~42.11 병합 → `merge/` 산출. 성공한 run 디렉터리는 삭제(`--keep-run` 제외) | 필수 |
+| FR42.6 | **골격 = 지금 사용자가 보는 자막** — `corrector.pick_source(kind="srt")`(신선한 교정본 있으면 그것, 없으면 원본). 큐 수·타임스탬프는 골격 **그대로**, 본문만 바뀐다. 원본 `srt/`·`txt/`·교정본 `fix/`는 **불변**(DQ-77) | 필수 |
+| FR42.7 | **시간 동기 스팬 비교** — 골격 큐와 전사 세그먼트를 두 포인터로 시간순 누적하다 끝 시각 차 ≤ 0.5초에서 스팬을 닫는다(상한 8큐). 스팬 텍스트를 A 정규화(FR40.7) + 공백·문장부호 제거 후 비교해 **동일하거나 유사도 ≥ 0.92면 그대로**(`kept`). 전사가 비는 스팬도 그대로(DQ-78) | 필수 |
+| FR42.8 | **규칙 선별(결정적, LLM 전)** — 다른 스팬 중 ⓐ 공백·문장부호 차이뿐 → kept ⓑ 사전 규칙(`corrector.apply_rules`)이 골격에서 치환을 내고 그 canonical이 전사에 있으면 규칙 채택(`rule`) ⓒ 나머지만 LLM 후보 | 필수 |
+| FR42.9 | **LLM 판정** — `ANTHROPIC_API_KEY`가 있을 때만(없으면 경고 1회 + 규칙만), `--no-llm`으로 끈다. 후보 스팬 20개 단위로 앞뒤 문맥·골격 큐(줄 단위)·전사 텍스트를 주고 **큐 수와 같은 줄 배열**을 JSON 스키마(`output_config.format`)로 받는다. 지시: 전사를 근거로 골격의 명백한 STT 오류만 고치고 어휘·어순은 골격 유지, 내용 추가 금지, 확신 없으면 그대로. 모델 `MERGE_LLM_MODEL`(기본 `claude-sonnet-5-5`), 서버측 fallbacks 기본. `refusal`·스키마 불일치·줄 수 불일치는 그 스팬 **kept**. 영상당 LLM 스팬 상한 400(초과는 kept + `unjudged` 계수, DQ-79) | 필수 |
+| FR42.10 | **숫자 충돌은 양쪽 표기** — 스팬에서 **전사에만 있는** 숫자 토큰(전사 − 골격)이 있으면 LLM 결과와 무관하게 골격 줄을 유지하고 끝에 ` ⟦전사: <그 토큰들>⟧`을 붙인다(`both`). 양쪽에 같은 숫자(`3D`)는 나열하지 않고 전사 숫자가 골격의 부분집합이면 표기하지 않는다(정밀도 우선 — 카나리아 실측 후 정정). 결정적이라 LLM이 숫자를 바꿔 쓸 수 없다(DQ-79) | 필수 |
+| FR42.11 | **검증·회로차단(결정적)** — ⓐ 큐 수·타임스탬프 골격 동일 ⓑ 줄 길이 [0.5×, 2×+10] ⓒ 결과 숫자 ⊆ 골격 숫자 ∪ 전사 숫자 ⓓ URL·타임코드 불변 — 위반 큐 원복(`reverted`). 파일 단위: 전사 커버리지(세그먼트 시간 합 / 골격 시간 합) < 0.4 또는 reverted 비율 > 30%면 **병합 거부**(`merge/` 미기록, 상태에 `rejected` 사유) | 필수 |
+| FR42.12 | **범위 밖(하지 않는 것)** — ⓐ 인덱싱·`get_full`(질의·요약 입력) 무변경 — 병합본은 **열람 전용**(DQ-80) ⓑ 대시보드에서 전사 실행 없음(FR30.5 유지) ⓒ `manual` 기본 제외 ⓓ 사전(FR40) 변경 없음 ⓔ 호스트 상주 서비스 없음 ⓕ `doctor` 검사 추가 없음(빈 값이 정상) ⓖ 백필 없음 ⓗ 원본·교정본 불변 | 명시 |
+| FR42.13 | **산출물·상태** — `merge/srt/<b>.srt` · `merge/txt/<b>.txt`(`srt_to_txt`) · `merge/changes/<b>.json`(스팬별 yt·turbo·result·decision) · `merge/turbo/<b>.srt`(원 전사, 감사용) · `merge/state.json`{basename: engine·model·base_variant·base_sha·turbo_sha·spans·kept·rule·llm·both·reverted·unjudged·llm_model·created_at}. 생성은 **쓸 때만**(`config.channel_subdirs` 무확장 — FR40 선례). **stale**(골격 sha 변경)이어도 열람은 되고 배지만 stale(DQ-81) | 필수 |
+| FR42.14 | **소비** — `GET /videos`에 `merged`·`merge_changes`·`merge_stale`; `GET /subtitle?variant=merge`(없으면 기존 `fix` 규칙으로 폴백, 응답 `variant`는 실제 값); 라이브러리 상세 토글 **교정본 → 원본 → 병합본** 순환(병합본 있을 때만 3상태), 배지 `🔀 병합 N건`; `/export/markdown?variant=merge`(공용 `_txt_source`) | 필수 |
+| FR42.15 | **삭제 정합** — `POST /videos/delete`가 `merger.forget_video`로 `merge/` 5종을 함께 지운다(고아 병합본 방지, FR40.17 선례). 이름 변경은 파일명 유지라 무영향, 채널 삭제·이동은 디렉터리 단위라 무영향 | 필수 |
+| FR42.16 | **운용 제약** — 네트워크는 prepare 단만(429·쿠키 FR13~14 그대로). `output/.turbo/`는 점 접두라 채널명과 충돌 불가(DQ-33ⓓ)이고 `doctor` 채널 판정(state.json/srt/meta) 밖이다. 터보 전사 1편 수 분 + LLM 호출 비용(영상당 수십 센트 수준)은 CLI 로그에 요약한다 | 필수 |
+
 ---
 
 ## 4. 비기능 요구사항 (NFR)
@@ -895,6 +922,7 @@ RSS 감지(FR29) → 그룹 추출 워커(FR24·FR34의 `_run_grouped`) → 진�
 | `./yt.sh correct [채널|폴더]` | **자막 용어 교정 계획만 출력(dry-run 기본)** — 교정 대상 편수·변경 예정 건수·재임베딩 예상 청크 수 | FR40.14·40.21 |
 | `./yt.sh correct [채널|폴더] --apply` | 교정본 산출(`fix/srt`·`fix/txt`·`fix/changes`·`fix/state.json`). 원본 `srt/`·`txt/`는 **쓰지 않는다** | FR40.3~40.4·40.10 |
 | `./yt.sh correct --status` | 교정 상태 점검 — stale 교정본·고아 교정본·죽은 규칙(적용 0건) 보고 | FR40.15·40.22 |
+| `./yt.sh transcribe --engine turbo [채널] [--video ID …] [--limit N] [--no-llm] [--keep-run] [--run ID]` | **턴보 전사 3단 파이프**(컨테이너 prepare → 호스트 `whisper-cli` Metal → 컨테이너 ingest). 무자막은 1차 자막 저장, 자막 있는 영상은 `merge/` 비교 병합. 기본 `--limit 10`, `manual` 제외 | FR42.1~42.5 |
 
 > **`auto_run` 적용 범위(FR34.7 · v5.10 확장):** 건너뛰기는 **`run`·`transcribe`의 인자 없는 전체 순회**와 **주기 자동 추출(FR37.5)** 에 적용된다(CLI는 공통 헬퍼 `main.bulk_targets`, 스케줄러는 같은 의미론을 `ChannelRegistry.names(auto_only=True)`로 공유한다).
 > `run 채널명`·`transcribe 채널명`으로 명시 지정하면 플래그와 무관하게 실행되고, `review`·`reextract`·`index`의 대상 산출은 이번 변경 범위가 아니다
@@ -1003,6 +1031,13 @@ RSS 감지(FR29) → 그룹 추출 워커(FR24·FR34의 `_run_grouped`) → 진�
 | FR41.3 | `dashboard/index.html`(`sortChannels` · `CHAN_SORT_KEYS` · `libSort`/`extSort` 탭별 정렬 상태 · `.chan-sort` 머리글 위임 → `renderLibChannels`/`renderExtChannels` 재렌더(재조회 없음)) | (클라이언트 정렬) |
 | FR41.5 | `dashboard/index.html`(`chanCards`·`extChanCards` 위임 — `.chan-sort`·버튼·배지를 `.chan-row`보다 먼저 등록, `extSelectChannel`·`libSelect` 유지) | (위임 순서) |
 | FR41.6 | (구현 없음 — 범위 명시) | — |
+| FR42.1·42.4 | `yt.sh`(`transcribe --engine turbo` 감지 → 3단 실행) · `host_turbo.py`(신규, 호스트 전용 stdlib — 매니페스트 → `whisper-cli` 루프 → `host_result.json`) | `output/.turbo/<run>/` |
+| FR42.2·42.3·42.5 | `transcriber.py`(`select_targets` · `prepare_run` · `ingest_run` · `_save_primary` — FR30 저장 경로 분리) · `main.py`(`cmd_transcribe` `--engine/--stage/--run/--video/--no-llm/--keep-run`) | manifest.json · wav · info.json |
+| FR42.6~42.11·42.13 | `merger.py`(신규 잎 — `merge_dirs` · `align_spans` · `prefilter` · `judge_llm` · `apply_numbers` · `verify` · `merge_video` · `load_state`/`video_status`/`pick_merge`/`forget_video`) | `merge/srt`·`merge/txt`·`merge/changes`·`merge/turbo`·`merge/state.json` |
+| FR42.14 | `kl_query.py`(`list_videos` `merged`·`merge_changes`·`merge_stale`) · `dashboard/server.py`(`_txt_source(variant="merge")` · `/subtitle` · `/export/markdown`) · `dashboard/index.html`(`showSubtitle` 3상태 토글 · `fmtMerge` 배지) | API 필드 · UI |
+| FR42.15 | `dashboard/server.py`(`delete_video` → `merger.forget_video`) | (정리) |
+| FR42.12·42.16 | (구현 없음 — 범위·제약 명시) | — |
+| FR30.7 | `requirements.txt`(`av<16`) | (의존성 핀) |
 
 ---
 
@@ -1060,7 +1095,7 @@ RSS 감지(FR29) → 그룹 추출 워커(FR24·FR34의 `_run_grouped`) → 진�
 
 ### 7.5 합격 판정 기준
 
-- **단위 검증:** DESIGN §9.1a의 V-U1~V-U41 전부 통과 (V-U3 제외 — 테스트 미구현). 기준선 `./yt.sh test` = **273 passed / 2 skipped** (2026-12-12 실측, v5.16 FR13.8 자동 자막 원어 트랙 우선 V-U41 5건 추가 — 2026-10-31 268에서 +5 — DESIGN §9.1a와 동일 값)
+- **단위 검증:** DESIGN §9.1a의 V-U1~V-U44 전부 통과 (V-U3 제외 — 테스트 미구현). 기준선 `./yt.sh test` = **281 passed / 2 skipped** (2026-12-12 실측, v5.16 FR13.8 자동 자막 원어 트랙 우선 V-U41 5건 추가 — 2026-10-31 268에서 +5 — DESIGN §9.1a와 동일 값)
 > **v5.11 — 이 값은 5곳에 중복된다**(본 절 · DESIGN §9.1a · `.claude/agents/qa-verifier.md` · `.claude/skills/pipeline-verify/SKILL.md` · `CLAUDE.md` 이력 최신 행). 한 세션에 4번 어긋났으므로(124 → 140 vs 163 → 180 → 185) 이제 **`audit.pytest-baseline`(FR38.11)이 5곳의 일치를 기계 판정**한다. 기준선을 바꿀 때는 5곳을 같은 커밋에서 고치고 `./yt.sh audit`가 0을 내는지 확인한다. FR38 구현(V-U35·V-U36 추가)은 이 값을 올릴 것이며, **선점된 번호에 테스트가 붙는 커밋에서** 5곳을 함께 갱신한다
 - **통합 검증:** V-I1~V-I8 전부 통과 (100%)
 - **검색 품질:** V-Q1~V-Q3 수동 확인, 주관적 만족도 기준

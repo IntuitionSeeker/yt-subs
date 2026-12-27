@@ -130,6 +130,36 @@ rm -rf output && mv output_backup_<ts> output
 - 영상당 수 분 걸립니다 (CPU 전사). 최초 1회 모델(기본 small) 다운로드.
 - 모델 변경: `WHISPER_MODEL=medium ./yt.sh transcribe ...` (tiny/base/small/medium)
 
+### 턴보 전사(호스트 GPU) + 자막 비교 병합 (FR42)
+
+```bash
+YT_NO_FIREFOX=1 ./yt.sh transcribe --engine turbo 채널명                 # 최신 10편
+YT_NO_FIREFOX=1 ./yt.sh transcribe --engine turbo 채널명 --video 영상ID   # 특정 영상만
+YT_NO_FIREFOX=1 ./yt.sh transcribe --engine turbo 채널명 --limit 3 --no-llm
+./yt.sh transcribe --engine turbo --run 20261226-085621                    # 중단된 run 재개
+```
+
+Docker는 Mac의 GPU(Metal)를 컨테이너에 주지 않으므로, 턴보 전사는 **호스트의 `whisper-cli`**(whisper.cpp)가
+맡고 다운로드·저장·병합은 컨테이너가 맡는 **3단 파이프**로 돕니다 — ① 컨테이너가 오디오를 받아 16kHz WAV로 바꾸고
+② 호스트가 `large-v3-turbo`로 전사한 뒤 ③ 컨테이너가 결과를 받아 저장합니다. 중간 산출물은 `output/.turbo/<run>/`에
+있고 성공하면 지워집니다(실패하면 남고 `--run ID`로 이어서 돌립니다).
+
+- **무자막 영상**: 전사가 그대로 1차 자막이 됩니다(`🎤전사`, 위 CPU 전사와 같은 결과물).
+- **자막이 있는 영상**: 유튜브 자막을 골격으로 두고(큐·타임스탬프 그대로) 전사와 **비교 병합**합니다.
+  같은 구간끼리 비교해 같거나 거의 같으면 그대로, 사전(FR40) 규칙이 맞으면 규칙대로, 그래도 다른 구간만
+  LLM이 판정합니다. **숫자가 서로 다르면 어느 쪽도 고르지 않고** 자막 줄 끝에 ` ⟦전사: 115⟧`처럼 전사 쪽
+  숫자를 함께 적어 둡니다. 결과는 채널 폴더 안 `merge/`에만 쓰이고 원본·교정본은 바뀌지 않습니다.
+- **병합본은 열람 전용**입니다 — 라이브러리 자막 상세의 토글(교정본 → 원본 → 병합본)과 Markdown 내보내기에서만
+  보이고, 색인·질의는 기존 그대로입니다. 배지 `🔀 N`이 병합 건수, `🔀?`는 원본이 재추출돼 낡았다는 뜻입니다.
+- **LLM 판정은 `ANTHROPIC_API_KEY`가 있을 때만** 돕니다(없으면 규칙 선별만 하고 경고 한 줄). 모델은
+  `MERGE_LLM_MODEL`(기본 `claude-sonnet-5-5`), 영상당 호출 상한 400스팬.
+- 준비물(호스트): `brew install whisper-cpp` + `~/models/whisper/ggml-large-v3-turbo.bin`
+  (다른 위치면 `YT_WHISPER_MODEL=`, 바이너리는 `YT_WHISPER_CLI=`). 실측 3.5분 영상 전사 4.8초(M5 Max, Metal).
+- `YT_NO_FIREFOX=1`은 serve를 그 플래그로 띄웠을 때 맞춰 주는 것입니다 — 낡은 Firefox 프로필로 오디오를 받으면
+  쿠키 무효 경고가 대시보드 상태 파일에 기록됩니다.
+- 기본 대상은 자동 자막(`🤖`)·전사(`🎤`) 영상 중 병합본이 없는 최신 10편이고, 수동 자막(`📝`)은 `--video`로
+  지정할 때만 포함됩니다.
+
 ### 품질 검토
 
 ```bash

@@ -5,6 +5,7 @@ import logging
 
 import config
 import corrector
+import merger
 
 log = logging.getLogger("query")
 
@@ -101,6 +102,8 @@ class KLQuery:
         # 교정 상태(FR40.16) — 정본은 `fix/state.json`이고 `meta/*.json` 스키마는
         # 건드리지 않는다(FR40.24ⓔ). 교정본이 없는 채널에서는 빈 맵이라 비용이 0이다.
         fix_status = corrector.video_status(self.channel)
+        # 병합 상태(FR42.14) — 정본은 `merge/state.json`. 없으면 빈 맵(비용 0). 열람 전용(DQ-80)
+        merge_status = merger.video_status(self.channel)
         for meta_file in sorted(self.dirs["meta"].glob("*.json")):
             meta = json.loads(meta_file.read_text(encoding="utf-8"))
             ud = meta.get("upload_date", "00000000")
@@ -129,6 +132,9 @@ class KLQuery:
                 "corrected": bool(fix_status.get(meta_file.stem, {}).get("corrected")),
                 "corrections": int(fix_status.get(meta_file.stem, {}).get("corrections", 0)),
                 "correction_stale": bool(fix_status.get(meta_file.stem, {}).get("stale")),
+                "merged": bool(merge_status.get(meta_file.stem, {}).get("merged")),
+                "merge_changes": int(merge_status.get(meta_file.stem, {}).get("changes", 0)),
+                "merge_stale": bool(merge_status.get(meta_file.stem, {}).get("stale")),
                 "url": meta.get("webpage_url"),
             })
         return sorted(videos, key=lambda v: v["upload_date"], reverse=True)

@@ -5022,3 +5022,336 @@ def test_pick_subtitle_live_shape_from_measurement():
     테스트에 적는다. `docs: _workspace/55_fr13_8_spec.md`.
     """
     assert "tlang=ko" in _TRANSLATED_KO and "tlang=" not in _ORIG_KO
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# V-U42 — 턴보 전사 병합 핵심 결정성 (FR42.6~42.11·42.13, DQ-77~79·81)
+#
+# LLM은 mock이다 — 결정적 부분(정렬·선별·숫자·검증·회로차단·상태)이 이 테스트의 대상이고
+# LLM 응답은 "줄 수가 맞는 문자열 배열"이라는 계약만 지키면 된다(어긋나면 kept).
+# ════════════════════════════════════════════════════════════════════════════
+def _srt(cues):
+    """[(start, end, text)] → SRT (초 단위)."""
+    import transcriber as tr
+    return "\n".join(f"{i}\n{tr._srt_ts(s)} --> {tr._srt_ts(e)}\n{t}\n"
+                     for i, (s, e, t) in enumerate(cues, 1))
+
+
+class _FakeLLM:
+    """`client.beta.messages.create` 흉내 — `answer(items)`로 스팬별 줄 배열을 돌려준다."""
+    def __init__(self, answer, refusal=False):
+        self.calls = []
+        self._answer, self._refusal = answer, refusal
+        self.beta = mock.MagicMock()
+        self.beta.messages.create.side_effect = self._create
+        self.messages = self.beta.messages
+
+    def _create(self, **kw):
+        self.calls.append(kw)
+        prompt = kw["messages"][0]["content"]
+        ids = [int(x) for x in re.findall(r"### 스팬 (\d+)", prompt)]
+        resp = mock.MagicMock()
+        resp.stop_reason = "refusal" if self._refusal else "end_turn"
+        body = {"spans": [{"id": i, "lines": self._answer(i)} for i in ids if self._answer(i) is not None]}
+        resp.content = [mock.MagicMock(type="text", text=json.dumps(body, ensure_ascii=False))]
+        return resp
+
+
+def test_merge_align_spans_sync_cap_and_coverage():
+    """ⓐ 시간 동기 스팬 — 세그먼트는 정확히 한 스팬에, 끝 시각 동기에서 닫히고, 상한 8큐에서 강제로 닫힌다."""
+    import merger, corrector
+    base = corrector.parse_cues(_srt([(i * 2, i * 2 + 2, f"큐{i}") for i in range(12)]))   # 0~24초
+    # 전사: 0~4 / 4~6 / 6~24(긴 세그먼트 1개 — 동기 불가 → 상한에서 강제 종료)
+    segs = [{"start": 0.0, "end": 4.0, "text": "A"}, {"start": 4.0, "end": 6.0, "text": "B"},
+            {"start": 6.0, "end": 24.0, "text": "C"}]
+    spans = merger.align_spans(base, segs)
+    assert spans[0]["cues"] == [0, 1] and spans[0]["turbo"] == "A", "0~4초 동기"
+    assert spans[1]["cues"] == [2] and spans[1]["turbo"] == "B"
+    # 긴 세그먼트는 중점(15초)이 지나는 스팬에 1회만 들어간다
+    turbo_texts = [sp["turbo"] for sp in spans]
+    assert turbo_texts.count("C") == 1 and sum(1 for t in turbo_texts if "C" in t) == 1
+    assert all(len(sp["cues"]) <= merger.SPAN_MAX_CUES for sp in spans)
+    assert sorted(i for sp in spans for i in sp["cues"]) == list(range(12)), "모든 큐가 정확히 한 스팬에"
+    assert 0.99 <= merger.coverage(spans) <= 1.0
+    # 커버리지 — 전사가 거의 없으면 낮다
+    assert merger.coverage(merger.align_spans(base, segs[:1])) < merger.COVERAGE_MIN
+
+
+def test_merge_prefilter_kept_rule_llm(monkeypatch):
+    """ⓑ 동일·유사·공백부호 차이는 kept ⓒ 사전 규칙 + 전사에 canonical → rule(조사 보존) · 나머지 llm."""
+    import merger
+    rules = _test_rules(monkeypatch)
+    mk = lambda base, turbo: {"cues": [0], "start": 0, "end": 2, "base": [base], "turbo": turbo, "turbo_dur": 2}
+    assert merger.prefilter(mk("안녕하세요 오늘은", "안녕하세요, 오늘은."), rules)["decision"] == "kept"
+    assert merger.prefilter(mk("&gt;&gt; 텔레그램으로 보냈어요", "텔레그램으로 보냈어요"), rules)["decision"] == "kept"
+    assert merger.prefilter(mk("아무 말", ""), rules) == {"decision": "kept", "reason": "no_turbo"}
+    r = merger.prefilter(mk("에이전틱 레그를 쓰면 좋습니다", "에이전틱 RAG를 쓰면 좋습니다"), rules)
+    assert r["decision"] == "rule" and r["lines"] == ["에이전틱 RAG를 쓰면 좋습니다"]
+    assert r["rules"] == ["ai-test/RAG"]
+    # 규칙은 나지만 전사에 canonical이 없으면 LLM 후보 (전사가 근거가 못 된다)
+    assert merger.prefilter(mk("에이전틱 레그를 쓰면", "에이전틱 다리를 쓰면"), rules)["decision"] == "llm"
+    assert merger.prefilter(mk("완전히 다른 문장입니다", "전혀 상이한 내용이군요"), rules)["decision"] == "llm"
+
+
+def test_merge_text_numbers_llm_verify_and_rejects(monkeypatch):
+    """ⓓ 숫자 충돌은 LLM 결과를 덮고 양쪽 표기 ⓔ 줄 길이·숫자 추가 위반 큐 원복 ⓕ 커버리지·원복 비율 회로차단
+    ⓖ LLM 줄 수 불일치·refusal·키 없음은 kept."""
+    import merger
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+    base = _srt([(0, 2, "삼성전자 주가가 오만원입니다"),      # 0: 숫자 충돌(전사 5만) → both
+                 (2, 4, "코스피는 삼천을 넘었어요"),          # 1: LLM 수정 대상
+                 (4, 6, "오늘 날씨가 좋네요"),                # 2: 동일 → kept
+                 (6, 8, "짧다")])                             # 3: LLM이 과도하게 늘림 → reverted
+    turbo = _srt([(0, 2, "삼성전자 주가가 5만원입니다"), (2, 4, "코스피는 3000을 넘었어요"),
+                  (4, 6, "오늘 날씨가 좋네요"), (6, 8, "짧다 짧다")])
+    answers = {1: ["코스피는 3000을 넘었어요"],                       # 숫자 추가 → 숫자 집합은 전사 ⊆ 허용이지만
+               3: ["짧다 라고 했는데 아주아주아주 길게 늘어난 줄입니다"]}   # 길이 위반 → reverted
+    fake = _FakeLLM(lambda i: answers.get(i))
+    res = merger.merge_text(base, turbo, rules=(), use_llm=True, llm_client=fake)
+    assert res["rejected"] is None and len(fake.calls) == 1
+    out = {sp["cues"][0]: sp for sp in res["spans"]}
+    # ⓓ 스팬0: 골격 유지 + 양쪽 표기 (LLM에 보내지도 않았어도 숫자는 결정적)
+    assert out[0]["decision"] == "both" and out[0]["result"][0].startswith("삼성전자 주가가 오만원입니다")
+    assert "⟦전사: 5⟧" in out[0]["result"][0]
+    # 스팬1: 숫자 집합 골격 {} vs 전사 {3000} 충돌 → LLM 결과를 덮고 both
+    assert out[1]["decision"] == "both" and "⟦전사: 3000⟧" in out[1]["result"][0]
+    assert out[2]["decision"] == "kept"
+    assert out[3]["decision"] == "reverted" and out[3]["reason"] == "length" and out[3]["result"] == ["짧다"]
+    s = res["summary"]
+    assert (s["kept"], s["both"], s["reverted"], s["llm"]) == (1, 2, 1, 0)
+    # 큐 수·타임스탬프 불변
+    import corrector
+    o, n = corrector.parse_cues(base), corrector.parse_cues(res["srt"])
+    assert [c.time for c in o] == [c.time for c in n] and len(o) == len(n) == 4
+
+    # ⓖ 줄 수 불일치 → kept(llm_unanswered) · refusal → kept · 키 없음 → 호출 0회 + unjudged
+    bad = _FakeLLM(lambda i: ["한 줄", "두 줄"])
+    base2 = _srt([(0, 2, "완전히 다른 문장입니다")]); turbo2 = _srt([(0, 2, "전혀 상이한 내용이군요")])
+    r2 = merger.merge_text(base2, turbo2, use_llm=True, llm_client=bad)
+    assert r2["spans"][0]["decision"] == "kept" and r2["spans"][0]["reason"] == "llm_unanswered"
+    r3 = merger.merge_text(base2, turbo2, use_llm=True, llm_client=_FakeLLM(lambda i: ["x"], refusal=True))
+    assert r3["spans"][0]["decision"] == "kept"
+    r4 = merger.merge_text(base2, turbo2, use_llm=True, llm_client=None)       # 키 없음
+    assert r4["spans"][0]["reason"] == "no_llm" and r4["summary"]["unjudged"] == 1
+    assert merger.llm_available() is False
+
+    # ⓕ 커버리지 미달 → rejected(산출 없음)
+    r5 = merger.merge_text(base, _srt([(0, 0.5, "삼성")]), use_llm=False)
+    assert r5["rejected"].startswith("coverage") and r5["srt"] is None
+    # 원복 비율 초과 → rejected (LLM이 모든 줄을 길게 늘인 경우)
+    long = _FakeLLM(lambda i: ["아주아주아주아주아주아주아주아주아주 길게 늘어난 줄입니다 정말로요"])
+    b6 = _srt([(0, 2, "가나다"), (2, 4, "라마바")]); t6 = _srt([(0, 2, "하하하"), (2, 4, "호호호")])
+    r6 = merger.merge_text(b6, t6, use_llm=True, llm_client=long)
+    assert r6["rejected"].startswith("reverted")
+
+
+def test_merge_video_outputs_state_stale_forget(tmp_path, monkeypatch):
+    """ⓗ `merge/` 5종 생성 · 원본·교정본 불변 · state/video_status · stale은 배지만(경로는 유지) · forget."""
+    import merger, corrector
+    out, ch = _fix_channel(tmp_path, monkeypatch, name="병합채널", basenames=("V1",))
+    merger._invalidate_state_cache()
+    rules = _test_rules(monkeypatch)
+    base_srt = (ch / "srt" / "V1.srt").read_text(encoding="utf-8")
+    # 전사 = 골격과 동일(큐 타이밍 그대로) + 큐3의 `레그`를 RAG로 — rule 스팬 1개가 나야 한다
+    import transcriber as tr
+    cues = su.parse_srt(base_srt)
+    turbo = _srt([(s, e, t.replace("에이전틱 레그를", "에이전틱 RAG를").replace("&gt;&gt; ", "").replace("[음악] ", ""))
+                  for s, e, t in cues])
+    before = _digest(sorted((ch / "srt").glob("*")) + sorted((ch / "txt").glob("*")))
+    entry = merger.merge_video("병합채널", "V1", turbo, rules=rules, use_llm=False, model_name="ggml-large-v3-turbo")
+    assert entry.get("rejected") is None and entry["base_variant"] == "src"
+    assert entry["rule"] >= 1 and entry["model"] == "ggml-large-v3-turbo" and entry["llm_model"] is None
+    md = merger.merge_dirs("병합채널")
+    for key, ext in (("srt", "srt"), ("txt", "txt"), ("changes", "json"), ("turbo", "srt")):
+        assert (md[key] / f"V1.{ext}").exists(), key
+    assert md["state"].exists()
+    assert _digest(sorted((ch / "srt").glob("*")) + sorted((ch / "txt").glob("*"))) == before, "원본 불변"
+    assert "RAG를" in (md["txt"] / "V1.txt").read_text(encoding="utf-8")
+    assert merger.pick_merge("병합채널", "V1", kind="txt") == md["txt"] / "V1.txt"
+    st = merger.video_status("병합채널")["V1"]
+    assert st["merged"] is True and st["changes"] >= 1 and st["stale"] is False
+    assert merger.has_fresh_merge("병합채널", "V1") is True
+    # 골격이 바뀌면(재추출) stale — 하지만 경로는 여전히 돌려준다(DQ-81), 선정에서는 다시 대상
+    (ch / "srt" / "V1.srt").write_text(base_srt + "\n99\n00:09:00,000 --> 00:09:01,000\n추가\n", encoding="utf-8")
+    assert merger.video_status("병합채널")["V1"]["stale"] is True
+    assert merger.pick_merge("병합채널", "V1") is not None
+    assert merger.has_fresh_merge("병합채널", "V1") is False
+    # 거부 기록은 "다시 대상이 되지 않는다"
+    merger._write_state(md["state"], {"V1": {"rejected": "coverage 0.1", "base_sha": "x"}})
+    assert merger.has_fresh_merge("병합채널", "V1") is True and merger.video_status("병합채널") == {}
+    assert merger.pick_merge("병합채널", "V1") is None
+    # forget — 파일 4종 + state 항목
+    merger._write_state(md["state"], {"V1": entry})
+    assert merger.forget_video("병합채널", "V1") == 4
+    assert merger.load_state("병합채널") == {} and not (md["srt"] / "V1.srt").exists()
+    # 사전 규칙이 교정본(fix)을 만든 뒤에는 골격이 교정본이다 (DQ-77)
+    (ch / "srt" / "V1.srt").write_text(base_srt, encoding="utf-8")
+    corrector._invalidate_state_cache(); corrector._rules_cache.clear()
+    corrector.correct_channel("병합채널", apply=True, rules=rules)
+    e2 = merger.merge_video("병합채널", "V1", turbo, rules=rules, use_llm=False)
+    assert e2["base_variant"] == "fix"
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# V-U43 — 턴보 run prepare / ingest (FR42.2~42.5·42.16, DQ-76)
+# ════════════════════════════════════════════════════════════════════════════
+def _turbo_channel(tmp_path, monkeypatch):
+    """채널 1개: A=무자막(none) · B=auto(병합 대상) · C=manual(기본 제외) · D=auto+신선한 병합본."""
+    import merger
+    out = _isolate(tmp_path, monkeypatch)
+    merger._invalidate_state_cache()
+    reg = ChannelRegistry()
+    reg.add("https://www.youtube.com/@turbo채널")
+    ch = out / "turbo채널"
+    for sub in ("srt", "txt", "meta"):
+        (ch / sub).mkdir(parents=True, exist_ok=True)
+    st = StateManager("turbo채널")
+    srt = _srt([(0, 2, "안녕하세요 오늘은 레그 이야기"), (2, 4, "삼천 포인트를 넘었습니다")])
+    for vid, sub, date in (("VIDB0000001", "auto", "20260103"), ("VIDC0000001", "manual", "20260102"),
+                           ("VIDD0000001", "auto", "20260101")):
+        b = f"{date}_{vid}"
+        (ch / "srt" / f"{b}.srt").write_text(srt, encoding="utf-8")
+        (ch / "txt" / f"{b}.txt").write_text(su.srt_to_txt(srt), encoding="utf-8")
+        (ch / "meta" / f"{b}.json").write_text(json.dumps({"id": vid, "title": vid, "upload_date": date,
+                                                            "sub_type": sub}), encoding="utf-8")
+        st.state[vid] = {"upload_date": date, "modified_date": None, "sub_type": sub,
+                         "extracted_at": "2026-12-01T00:00:00", "basename": b}
+    st.state["VIDA0000001"] = {"upload_date": "20260104", "modified_date": None, "sub_type": "none",
+                               "extracted_at": "2026-12-01T00:00:00", "basename": ""}
+    st.save()
+    md = merger.merge_dirs("turbo채널")
+    merger._write_state(md["state"], {"20260101_VIDD0000001": {
+        "engine": "turbo", "base_sha": merger.sha256_text(srt), "rule": 1, "llm": 0, "both": 0}})
+    return out, ch, reg
+
+
+def test_turbo_select_targets(tmp_path, monkeypatch):
+    """ⓐ none→primary · auto 중 병합본 없음→merge · manual 제외 · 신선한 병합본 제외 · 최신순·limit · --video는 manual 포함."""
+    import transcriber as tr
+    out, ch, reg = _turbo_channel(tmp_path, monkeypatch)
+    got = tr.select_targets(reg.get("turbo채널"))
+    assert got == [{"vid": "VIDA0000001", "basename": None, "mode": "primary"},
+                   {"vid": "VIDB0000001", "basename": "20260103_VIDB0000001", "mode": "merge"}]
+    assert tr.select_targets(reg.get("turbo채널"), limit=1) == got[:1]
+    v = tr.select_targets(reg.get("turbo채널"), videos=["VIDC0000001", "NOPE0000001"])
+    assert v == [{"vid": "VIDC0000001", "basename": "20260102_VIDC0000001", "mode": "merge"}]
+
+
+def test_turbo_prepare_and_ingest(tmp_path, monkeypatch):
+    """ⓑ prepare: wav·info.json(formats 제거)·manifest(prompt=사전 용어) ⓒ ingest: primary=FR30 산출 · merge=merge/ + 원본 불변
+    ⓓ 호스트 실패 항목 건너뜀(run 유지) ⓔ 성공 run 삭제 / --keep-run 유지."""
+    import transcriber as tr, merger
+    out, ch, reg = _turbo_channel(tmp_path, monkeypatch)
+    rules = _test_rules(monkeypatch)                      # glossary → 픽스처 (prompt에 RAG·Harness·DEER)
+    monkeypatch.setattr(tr.time, "sleep", lambda s: None)
+    infos = {"VIDA0000001": dict(_ORIGIN_INFO, id="VIDA0000001", title="무자막 영상", upload_date="20260104",
+                                 formats=[{"url": "x"}], thumbnails=[1], automatic_captions={"ko": []}),
+             "VIDB0000001": dict(_ORIGIN_INFO, id="VIDB0000001", title="VIDB0000001", upload_date="20260103")}
+
+    def fake_dl(self, vid, tmpdir):
+        p = Path(tmpdir) / f"{vid}.m4a"; p.write_bytes(b"audio")
+        return p, infos[vid]
+    monkeypatch.setattr(tr.Transcriber, "_download_audio", fake_dl)
+    monkeypatch.setattr(tr, "_to_wav16k", lambda src, dst: dst.write_bytes(b"RIFF" + src.read_bytes()))
+
+    res = tr.prepare_run(reg, ["turbo채널"], run_id="20261226-000000")
+    run_dir = tr.turbo_root() / "20261226-000000"
+    assert res["items"] == 2 and run_dir == out / ".turbo" / "20261226-000000"
+    man = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert [it["mode"] for it in man["items"]] == ["primary", "merge"]
+    assert all((run_dir / it["wav"]).exists() and (run_dir / it["info"]).exists() for it in man["items"])
+    info_a = json.loads((run_dir / "VIDA0000001.info.json").read_text(encoding="utf-8"))
+    assert "formats" not in info_a and "automatic_captions" not in info_a and info_a["title"] == "무자막 영상"
+    assert man["items"][0]["prompt"] == "DEER, Harness, Learnback, RAG"       # corrector.fixed_terms(규칙 canonical 정렬)
+    assert man["items"][1]["basename"] == "20260103_VIDB0000001" and man["items"][0]["lang"] == "ko"
+
+    # 호스트 결과 흉내 — B는 성공, A는 실패(결과 없음)
+    (run_dir / "VIDB0000001.srt").write_text(
+        _srt([(0, 2, "안녕하세요 오늘은 RAG 이야기"), (2, 4, "3000 포인트를 넘었습니다")]), encoding="utf-8")
+    (run_dir / "VIDB0000001.json").write_text(json.dumps({"params": {"model": "/m/ggml-large-v3-turbo.bin"}}), encoding="utf-8")
+    (run_dir / "host_result.json").write_text(json.dumps({"VIDB0000001": {"ok": True}, "VIDA0000001": {"ok": False}}), encoding="utf-8")
+    before = _digest(sorted((ch / "srt").glob("*")) + sorted((ch / "txt").glob("*")))
+    stats = tr.ingest_run(reg, "20261226-000000", use_llm=False)
+    assert stats == {"primary": 0, "merged": 1, "rejected": 0, "skipped": 1, "error": 0, "total": 2}
+    assert run_dir.exists(), "실패 항목이 있으면 run 유지(재개용)"
+    md = merger.merge_dirs("turbo채널")
+    assert (md["srt"] / "20260103_VIDB0000001.srt").exists()
+    merged = (md["txt"] / "20260103_VIDB0000001.txt").read_text(encoding="utf-8")
+    assert "RAG" in merged and "⟦전사: 3000⟧" in merged, "규칙 스팬 + 숫자 양쪽 표기"
+    assert merger.load_state("turbo채널")["20260103_VIDB0000001"]["model"] == "ggml-large-v3-turbo"
+    assert _digest(sorted((ch / "srt").glob("*")) + sorted((ch / "txt").glob("*"))) == before, "원본 불변"
+
+    # A도 전사 결과가 생기면(재개) primary 저장 — FR30과 동일 산출
+    (run_dir / "VIDA0000001.srt").write_text(_srt([(0, 2, "전사 문장")]), encoding="utf-8")
+    (run_dir / "host_result.json").write_text(json.dumps({"VIDB0000001": {"ok": True}, "VIDA0000001": {"ok": True}}), encoding="utf-8")
+    stats2 = tr.ingest_run(reg, "20261226-000000", use_llm=False, keep_run=True)
+    assert stats2["primary"] == 1 and stats2["skipped"] == 0 and run_dir.exists(), "--keep-run"
+    b = su.make_basename("20260104", "무자막 영상")
+    meta = json.loads((ch / "meta" / f"{b}.json").read_text(encoding="utf-8"))
+    assert meta["sub_type"] == "whisper" and meta["origin"][0]["kind"] == "transcribe"
+    assert StateManager("turbo채널").state["VIDA0000001"]["sub_type"] == "whisper"
+    assert (ch / "srt" / f"{b}.srt").exists() and (ch / "txt" / f"{b}.txt").exists()
+    log_rows = (ch / "extract_log.csv").read_text(encoding="utf-8-sig")
+    assert "transcribe:turbo" in log_rows and "merge:turbo" in log_rows
+    stats3 = tr.ingest_run(reg, "20261226-000000", use_llm=False)
+    assert not run_dir.exists(), "전부 성공하면 run 삭제"
+    # 다음 선정에서 A·B는 빠진다(A는 whisper라 병합 대상이지만 D처럼 신선한 병합본은 없다 → merge 후보)
+    nxt = tr.select_targets(reg.get("turbo채널"))
+    assert [t["vid"] for t in nxt] == ["VIDA0000001"] and nxt[0]["mode"] == "merge"
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# V-U44 — 병합본 소비 · 삭제 정합 (FR42.14~42.15, DQ-80)
+# ════════════════════════════════════════════════════════════════════════════
+def test_merge_consumption_and_delete(tmp_path, monkeypatch):
+    """`/videos` 필드 · `/subtitle?variant=merge`(없으면 fix 규칙 폴백, variant는 실제 값) · Markdown · 삭제가 merge/ 정리."""
+    pytest.importorskip("fastapi")
+    import merger, corrector
+    from kl_query import KLQuery
+    out, ch = _fix_channel(tmp_path, monkeypatch, name="소비채널", basenames=("V1", "V2"))
+    merger._invalidate_state_cache()
+    import server
+    vids = {v["basename"]: v for v in KLQuery("소비채널").list_videos()}
+    assert vids["V1"]["merged"] is False and vids["V1"]["merge_changes"] == 0 and vids["V1"]["merge_stale"] is False
+    got = server.subtitle(channel="소비채널", basename="V1", variant="merge")
+    assert got["variant"] == "src", "병합본 없음 → fix 규칙 폴백(교정본도 없으니 원본)"
+
+    base_srt = (ch / "srt" / "V1.srt").read_text(encoding="utf-8")
+    turbo = _srt([(s, e, t.replace("에이전틱 레그를", "에이전틱 RAG를")) for s, e, t in su.parse_srt(base_srt)])
+    merger.merge_video("소비채널", "V1", turbo, rules=_test_rules(monkeypatch), use_llm=False)
+    vids = {v["basename"]: v for v in KLQuery("소비채널").list_videos()}
+    assert vids["V1"]["merged"] is True and vids["V1"]["merge_changes"] >= 1 and vids["V2"]["merged"] is False
+    m = server.subtitle(channel="소비채널", basename="V1", variant="merge")
+    assert m["variant"] == "merge" and "RAG를" in m["text"] and m["merge_changes"] >= 1 and m["corrections"] == 0
+    assert server.subtitle(channel="소비채널", basename="V1")["variant"] == "src", "기본은 바뀌지 않는다(열람 전용)"
+    md = server.export_markdown(channel="소비채널", basename="V1", variant="merge")
+    assert "RAG를" in md["markdown"]
+    # 인덱서 소스 선택은 무변경 — 병합본을 글롭하거나 읽지 않는다 (DQ-80)
+    src = (Path(__file__).parent.parent / "kl_indexer.py").read_text(encoding="utf-8")
+    assert "merger" not in src and "pick_merge" not in src
+
+    # 삭제 — merge/ 4파일 + state 항목까지
+    from fastapi.testclient import TestClient
+    import kl_indexer
+    monkeypatch.setattr(kl_indexer.KLIndexer, "delete_video", lambda self, vid: None)
+    monkeypatch.setattr(server.MANAGER, "is_busy", lambda: False)
+    client = TestClient(server.app)
+    r = client.post("/videos/delete", json={"channel": "소비채널", "basename": "V1"})
+    assert r.status_code == 200, r.text
+    mdirs = merger.merge_dirs("소비채널")
+    assert not (mdirs["srt"] / "V1.srt").exists() and not (mdirs["turbo"] / "V1.srt").exists()
+    assert merger.load_state("소비채널") == {}
+
+
+def test_frontend_consumes_merge_shape():
+    """프론트가 병합 응답 키를 실제로 읽는가 (FR42.14 — 배지·3상태 토글). DQ-62 교훈."""
+    html = (Path(__file__).parent.parent / "dashboard" / "index.html").read_text(encoding="utf-8")
+    for token in ("fmtMerge(v)", "mergeTitle(v)", "v.merged", "v.merge_changes", "v.merge_stale",
+                  "nextVariant(", "merge_changes }", "class=\"mergemark", "VARIANT_LABEL[nxt]"):
+        assert token in html, f"소비 UI 조각 누락: {token}"
+    render = html.split("function renderLibList")[1].split("\nfunction ")[0]
+    assert "fmtMerge(v)" in render, "라이브러리 행에 병합 배지가 없다"
+    kl = (Path(__file__).parent.parent / "kl_query.py").read_text(encoding="utf-8")
+    for key in ('"merged"', '"merge_changes"', '"merge_stale"'):
+        assert key in kl, f"서버 응답 키 누락: {key}"

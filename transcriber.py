@@ -1,8 +1,16 @@
-"""무자막 영상 Whisper 전사 폴백. FR30 — CLI 전용(transcribe 명령)."""
+"""무자막 영상 Whisper 전사 폴백(FR30) + 턴보 전사 run prepare/ingest(FR42). CLI 전용.
+
+`--engine faster`(기본)는 컨테이너 안 faster-whisper CPU 경로(FR30)다. `--engine turbo`는
+컨테이너가 오디오를 준비하고(prepare) 호스트 `whisper-cli`(Metal)가 전사한 뒤 컨테이너가
+결과를 받아 저장·병합한다(ingest) — DQ-76. 두 경로의 **저장은 `_save_primary` 하나**다.
+"""
+import json
 import time
 import shutil
 import logging
 import tempfile
+import subprocess
+from datetime import datetime
 from pathlib import Path
 
 import yt_dlp
@@ -10,6 +18,7 @@ import yt_dlp
 import config
 import subtitle_utils as su
 from extractor import Extractor
+from state_manager import StateManager
 
 log = logging.getLogger("transcriber")
 
@@ -138,24 +147,35 @@ class Transcriber:
             # info.duration 을 알아야 진행률을 낼 수 있다 (FR30.6)
             duration = getattr(winfo, "duration", 0) or 0
             srt = segments_to_srt(with_progress(segments, duration, on_progress))
-            if not srt.strip():
-                raise RuntimeError("전사 결과가 비어 있음")
-            txt = su.srt_to_txt(srt)
-
-            (self.ext.dirs["srt"] / f"{basename}.srt").write_text(srt, encoding="utf-8")
-            (self.ext.dirs["txt"] / f"{basename}.txt").write_text(txt, encoding="utf-8")
-            # 무자막 영상은 process_video가 meta를 쓰지 않으므로 **여기서 처음
-            # 만들어진다** — 출처는 `transcribe` (FR39.2)
-            meta = self.ext.meta.save(info, basename, "whisper",
-                                      origin_entry={"kind": "transcribe"})
-            meta["basename"] = basename
-            self.ext.state.mark_done(vid, meta)
-            self.ext._log_row([vid, upload_date, title, "transcribe", "whisper",
-                               "ok", basename])
-            log.info(f"  ✅ 전사 완료: {basename}")
+            self._save_primary(vid, info, srt, basename=basename)
             return "ok"
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
+
+    def _save_primary(self, vid: str, info: dict, srt: str, basename: str = None,
+                      engine: str = "whisper") -> str:
+        """전사 SRT를 **1차 자막**으로 저장 — FR30(faster)·FR42 primary(turbo) 공용 경로.
+
+        `srt/`·`txt/`·meta(`sub_type="whisper"`, 출처 `transcribe`)·state·extract_log.
+        무자막 영상은 `process_video`가 meta를 쓰지 않으므로 **여기서 처음 만들어진다**(FR39.2).
+        `sub_type` 값은 엔진과 무관하게 `whisper` 하나다(FR30.3 — 값 늘리지 않음).
+        """
+        if not (srt or "").strip():
+            raise RuntimeError("전사 결과가 비어 있음")
+        title = info.get("title", vid)
+        upload_date = info.get("upload_date", "00000000")
+        basename = basename or su.make_basename(upload_date, title)
+        txt = su.srt_to_txt(srt)
+        (self.ext.dirs["srt"] / f"{basename}.srt").write_text(srt, encoding="utf-8")
+        (self.ext.dirs["txt"] / f"{basename}.txt").write_text(txt, encoding="utf-8")
+        meta = self.ext.meta.save(info, basename, "whisper",
+                                  origin_entry={"kind": "transcribe"})
+        meta["basename"] = basename
+        self.ext.state.mark_done(vid, meta)
+        self.ext._log_row([vid, upload_date, title, f"transcribe:{engine}", "whisper",
+                           "ok", basename])
+        log.info(f"  ✅ 전사 완료({engine}): {basename}")
+        return basename
 
     def run(self, limit: int = None, on_progress=None) -> dict:
         vids = self.targets()
@@ -184,3 +204,182 @@ class Transcriber:
         self.ext.state.save()
         log.info(f"  ✅ 전사 {stats['ok']} · ✗ 실패 {stats['error']} / 대상 {stats['total']}")
         return stats
+
+
+# ═══ 턴보 전사 run — prepare / ingest (FR42.2~42.5, DQ-76) ═══════════════════
+TURBO_DIRNAME = ".turbo"           # output/.turbo/<run_id>/ — 점 접두 = 채널명과 충돌 불가(DQ-33ⓓ)
+MERGE_SUB_TYPES = ("auto", "whisper")   # 병합 대상 자막 유형 — `manual`은 기본 제외(FR42.2)
+DEFAULT_LIMIT = 10
+
+
+def turbo_root() -> Path:
+    return config.OUTPUT_BASE / TURBO_DIRNAME
+
+
+def new_run_id() -> str:
+    return datetime.now().strftime("%Y%m%d-%H%M%S")
+
+
+def _slim_info(info: dict) -> dict:
+    """info.json에 남길 것만 — formats·thumbnails·캡션 트랙은 크고 쓸모없다."""
+    drop = {"formats", "thumbnails", "automatic_captions", "subtitles", "heatmap",
+            "requested_formats", "requested_downloads", "http_headers", "url"}
+    return {k: v for k, v in (info or {}).items() if k not in drop}
+
+
+def select_targets(channel_cfg: dict, limit: int = DEFAULT_LIMIT, videos=None) -> list:
+    """대상 선정(FR42.2) — `[{vid, basename|None, mode}]`.
+
+    ⓐ state `sub_type=none` → `primary`(무자막: 전사가 1차 자막이 된다)
+    ⓑ meta/state `sub_type ∈ MERGE_SUB_TYPES` 중 신선한 병합본(또는 거부 기록)이 없는 것 → `merge`
+    최신순(`upload_date`·`extracted_at`), `limit` 적용. `manual`은 제외하되 `videos`(명시)면 포함.
+    """
+    import merger
+    name = channel_cfg["name"]
+    state = StateManager(name).state
+    mstate = merger.load_state(name)
+    out = []
+    if videos:
+        for vid in videos:
+            st = state.get(vid)
+            if not st:
+                log.warning(f"  ⚠️ {vid}: state에 없는 영상 — 건너뜀(먼저 추출하세요)")
+                continue
+            mode = "primary" if st.get("sub_type") == "none" else "merge"
+            out.append({"vid": vid, "basename": st.get("basename") or None, "mode": mode})
+        return out
+    rows = sorted(state.items(),
+                  key=lambda kv: ((kv[1] or {}).get("upload_date") or "", (kv[1] or {}).get("extracted_at") or ""),
+                  reverse=True)
+    for vid, st in rows:
+        st = st or {}
+        sub = st.get("sub_type")
+        if sub == "none":
+            out.append({"vid": vid, "basename": None, "mode": "primary"})
+        elif sub in MERGE_SUB_TYPES and st.get("basename"):
+            if merger.has_fresh_merge(name, st["basename"], state=mstate):
+                continue
+            out.append({"vid": vid, "basename": st["basename"], "mode": "merge"})
+        if limit and len(out) >= limit:
+            break
+    return out
+
+
+def _to_wav16k(src: Path, dst: Path):
+    """whisper-cli는 flac·mp3·ogg·wav만 읽는다(실측) → 16kHz mono PCM WAV로 변환."""
+    cmd = ["ffmpeg", "-loglevel", "error", "-y", "-i", str(src), "-vn",
+           "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", str(dst)]
+    proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    if proc.returncode != 0 or not dst.exists():
+        raise RuntimeError(f"ffmpeg 변환 실패: {(proc.stderr or '')[-200:]}")
+
+
+def prepare_run(reg, channels: list, limit: int = DEFAULT_LIMIT, videos=None,
+                run_id: str = None, prompt_terms=None) -> dict:
+    """① prepare — 대상 선정 → 오디오 다운로드 → WAV 변환 → manifest. 네트워크는 이 단뿐."""
+    import corrector, glossary
+    run_id = run_id or new_run_id()
+    run_dir = turbo_root() / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    manifest = {"run_id": run_id, "engine": "turbo", "created_at": datetime.now().isoformat(timespec="seconds"),
+                "items": []}
+    for name in channels:
+        cfg = reg.get(name)
+        targets = select_targets(cfg, limit=limit, videos=videos)
+        if not targets:
+            log.info(f"━━━ {name}: 턴보 전사 대상 없음 ━━━")
+            continue
+        t = Transcriber(cfg)
+        rules = glossary.load(glossary.resolve(name))
+        prompt = ", ".join(prompt_terms if prompt_terms is not None else corrector.fixed_terms(rules))
+        log.info(f"━━━ 턴보 prepare: {name} — 대상 {len(targets)}개 ━━━")
+        for i, tg in enumerate(targets, 1):
+            vid = tg["vid"]
+            tmpdir = tempfile.mkdtemp(prefix="ytsub_turbo_")
+            try:
+                audio_path, info = t._download_audio(vid, tmpdir)
+                wav = run_dir / f"{vid}.wav"
+                _to_wav16k(audio_path, wav)
+                (run_dir / f"{vid}.info.json").write_text(
+                    json.dumps(_slim_info(info), ensure_ascii=False), encoding="utf-8")
+                manifest["items"].append({"vid": vid, "channel": name, "basename": tg["basename"],
+                                          "lang": t.lang, "mode": tg["mode"], "wav": wav.name,
+                                          "info": f"{vid}.info.json", "prompt": prompt})
+                log.info(f"  [{i}/{len(targets)}] 🎧 {vid} ({tg['mode']}) wav 준비")
+            except Exception as exc:
+                msg = str(exc)
+                log.error(f"  ✗ 오디오 준비 실패 {vid}: {msg[:80]}")
+                if Extractor._is_429(msg):
+                    log.warning("  ⛔ 429 차단 — prepare를 중단합니다. 나중에 다시 시도하세요.")
+                    break
+            finally:
+                shutil.rmtree(tmpdir, ignore_errors=True)
+            if i < len(targets):
+                time.sleep(5)      # 영상 간 소휴식 (FR30.2와 동일)
+    (run_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2),
+                                           encoding="utf-8")
+    log.info(f"▢ prepare 완료: {len(manifest['items'])}편 → {run_dir}")
+    return {"run_id": run_id, "run_dir": run_dir, "items": len(manifest["items"])}
+
+
+def ingest_run(reg, run_id: str, use_llm: bool = True, keep_run: bool = False) -> dict:
+    """③ ingest — 호스트 결과(`<vid>.srt`)를 받아 primary 저장 또는 병합(FR42.5)."""
+    import merger, glossary
+    run_dir = turbo_root() / run_id
+    manifest_path = run_dir / "manifest.json"
+    if not manifest_path.exists():
+        raise FileNotFoundError(f"run을 찾을 수 없습니다: {run_dir}")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    host = {}
+    if (run_dir / "host_result.json").exists():
+        host = json.loads((run_dir / "host_result.json").read_text(encoding="utf-8"))
+    stats = {"primary": 0, "merged": 0, "rejected": 0, "skipped": 0, "error": 0,
+             "total": len(manifest.get("items") or [])}
+    if use_llm and not merger.llm_available():
+        log.warning("  ⚠️ ANTHROPIC_API_KEY가 없어 LLM 판정 없이 **규칙 선별만**으로 병합합니다 (FR42.9)")
+        use_llm = False
+    model_name = ""
+    cache = {}
+    for it in manifest.get("items") or []:
+        vid, name = it["vid"], it["channel"]
+        srt_path = run_dir / f"{vid}.srt"
+        hres = host.get(vid) or {}
+        if not srt_path.exists() or (hres and not hres.get("ok", True)):
+            stats["skipped"] += 1
+            log.warning(f"  ⏭ {vid}: 호스트 전사 결과 없음 — 건너뜀")
+            continue
+        turbo_srt = srt_path.read_text(encoding="utf-8")
+        if not model_name and (run_dir / f"{vid}.json").exists():
+            try:                      # whisper-cli -oj: params.model = 모델 파일 경로
+                wj = json.loads((run_dir / f"{vid}.json").read_text(encoding="utf-8"))
+                model_name = Path((wj.get("params") or {}).get("model") or "").stem
+            except Exception:
+                model_name = ""
+        try:
+            if name not in cache:
+                cfg = reg.get(name)
+                cache[name] = (Transcriber(cfg), glossary.load(glossary.resolve(name)))
+            t, rules = cache[name]
+            if it["mode"] == "primary":
+                info = json.loads((run_dir / it["info"]).read_text(encoding="utf-8"))
+                t._save_primary(vid, info, turbo_srt, engine="turbo")
+                stats["primary"] += 1
+            else:
+                entry = merger.merge_video(name, it["basename"], turbo_srt, rules=rules,
+                                           use_llm=use_llm, model_name=model_name or "large-v3-turbo")
+                stats["rejected" if entry.get("rejected") else "merged"] += 1
+                t.ext._log_row([vid, it.get("basename") or "-", "-", "merge:turbo", "merge",
+                                "rejected" if entry.get("rejected") else "ok", it["basename"]])
+        except Exception as exc:
+            stats["error"] += 1
+            log.error(f"  ✗ ingest 실패 {vid}: {str(exc)[:100]}")
+    for t, _ in cache.values():
+        t.ext.state.save()
+    log.info(f"▢ ingest 완료: 1차 자막 {stats['primary']} · 병합 {stats['merged']} · 거부 {stats['rejected']} · "
+             f"건너뜀 {stats['skipped']} · 오류 {stats['error']} / {stats['total']}")
+    if not keep_run and stats["error"] == 0 and stats["skipped"] == 0:
+        shutil.rmtree(run_dir, ignore_errors=True)
+        log.info(f"  🧹 run 디렉터리 삭제: {run_dir.name}")
+    else:
+        log.info(f"  📁 run 디렉터리 유지: {run_dir} (재개: --run {run_id})")
+    return stats

@@ -1,8 +1,8 @@
 # DESIGN — YouTube 자막 수집 · 지식층 파이프라인
 
-> **버전:** v5.16  
+> **버전:** v5.17  
 > **작성일:** 2026-08-09  
-> **연계 문서:** REQUIREMENTS.md v5.16 (FR1~FR41)  
+> **연계 문서:** REQUIREMENTS.md v5.17 (FR1~FR42)  
 > **주요 변경:** 질의 인터페이스(FR9)·질의 하네스(FR10)·웹 대시보드(FR11~12) 설계 편입,
 > 쿠키/429 방어(FR13~14), 재생목록 카테고리(FR15), 라이브 추출(FR16),
 > 대시보드 추출 인터페이스·진행율·쿠키상태·라이브러리(FR17~20) 설계 추가,
@@ -41,6 +41,7 @@
 > **v5.14:** 자막 교정 회로차단 계수 범위 정정(FR40.7ⓓ·FR40.10, §2.16·§3.14·§9.1a·§10) — `correct_text`가 변경 큐를 **A/C로 분리 계수**하고 회로차단은 `changed_c`만 `_change_limit`(비율 **10%**·바닥 10·절대 200)와 비교한다. A `normalize`에 **인라인 서식 태그 제거**(`<b>`·`<i>`·`<u>`·`<font>`, 엔티티 복원 직후)를 추가한다 — 인덱스 청크 경로 `parse_srt`는 태그를 벗기지 않으므로(`_clean_text`는 `srt_to_txt` 전용) 복원만 하면 `<b>`가 청크에 실린다. `verify(base_cues=stage_a)`로 큐 단위 검증 ⓑ~ⓓ도 **C 치환만** 보고 원복은 A 결과까지만 한다(A에 적용하면 `<b>` 영상 408/408큐가 길이 검사로 전부 원복 — 실측 원복 1,008큐 중 1,003큐가 A). `ENGINE_VERSION` 1→2(기존 교정본 stale → 원본 폴백 → `correct --apply` 재실행으로 복구). 근거는 DQ-73(실측 hold 34편 중 31편이 A만으로 상한 초과 = 역선택). 검증은 V-U39 ⓖ·ⓘ 보강(번호 신설 없음)
 > **v5.15:** 채널 목록 표 전환 · 열 정렬 · 목록 스크롤(FR41, §2.9b·§9.3·§10) — `dashboard/index.html`만 바뀐다. 라이브러리 채널 목록 컨테이너 `.chan-wrap`에 `max-height: 38vh; overflow-y: auto`(추출 탭 60vh)를 주어 채널 338개에서 폴더 섹션·영상 목록이 잘리던 결함을 닫고, 카드 렌더 `chanCardHtml`/`extCardHtml`을 **표 행** `chanRowHtml`/`extRowHtml`로 바꾼다. 표는 공통 조각 `chanTableHtml(list, sort, rowFn)`이 머리글(`.chan-sort`, ▲/▼)과 행을 만들고, 정렬은 `sortChannels(list, sort)`가 `CHAN_SORT_KEYS`(채널명 `localeCompare('ko')`·추출·멤버십·무자막·최근 추출일·메모)로 **클라이언트에서만** 수행한다 — 빈 값은 방향과 무관하게 끝. 정렬 상태 `libSort`/`extSort`는 탭별 세션 변수이고(`extCollapsed` 선례) 머리글 클릭은 재조회 없이 `renderLibChannels`/`renderExtChannels`로 캐시(`libStats`/`extStats`)를 재렌더한다. 폴더 섹션·접기·전체 보기는 그대로이고 섹션마다 표 1개다(DQ-74). 행 요소 클래스는 `.chan-card` → `.chan-row`로 바꾸되 위임 **등록 순서는 유지**한다(FR36.7). 검증 V-D25
 > **v5.16 (버그 수정):** 자동 자막 원어 트랙(`-orig`) 우선(FR13.8, §2.2·§9.1a·§9.3·§10) — `extractor.py` `_pick_subtitle` 1함수. yt-dlp가 `automatic_captions["ko"]`를 **번역 트랙**(`tlang=ko`)으로, 원본을 `ko-orig`로 노출하는데 `ko`를 집어 매 요청 429였다(2026-12-06~12). 실측 근거는 DQ-75. 선택 순서 수동 → `<lang>-orig` → `<FALLBACK>-orig` → 어느 `*-orig`(정렬 순) → 번역(최후). 검증 V-U41(5건)·V-D26(카나리아)  
+> **v5.17:** 턴보 전사 · 자막 비교 병합(FR42, §2.17·§2.18·§3.15·§4·§5.9·§5.13·§7·§8·§9.1a·§9.3·§10) + FR30.7 결함 수정 — Docker Desktop은 Metal을 노출하지 않으므로 전사는 **호스트 `whisper-cli`(whisper.cpp)** 에서 돌고, 실행 형태는 상주 서비스가 아니라 **CLI 3단 파이프**(컨테이너 prepare → 호스트 → 컨테이너 ingest, DQ-76)다. 병합은 신규 잎 모듈 `merger.py` 하나: 골격 = 현재 보는 자막(큐·타임스탬프 불변, DQ-77) · 시간 동기 스팬 비교(DQ-78) · 규칙 선별 후 **선별된 스팬만 LLM**, 숫자 충돌은 **결정적 양쪽 표기**(DQ-79) · 검증·회로차단 · `merge/` 산출. 병합본은 **열람 전용**(DQ-80) · stale은 배지(DQ-81). `requirements.txt` `av<16`(DQ-82 — faster-whisper 1.2.1 × PyAV 19 즉시 실패 실측).
 
 > **v5.5 정합 정정 (2026-09-20, 문서 전용):** §9.1을 전면 재정렬해 V-U 번호 충돌·누락을 해소했다 — **정본은 `tests/test_unit.py`**(실행되는 것이 진실). 구 목록의 `V-U12 reflow_sentences`·`V-U13 live guard`는 테스트 파일이 쓰는 `V-U12 채널 폴더(FR25.1)`·`V-U13 챕터 정규화(FR27.1)`에 자리를 내주고 번호를 폐기(검증 자체는 §9.1b에 존치), 누락돼 있던 V-U14(Whisper SRT 조립)·V-U15(RSS 파싱)·V-U16(이름 변경)·V-U11b(재생목록 URL 분류)를 편입했다. 코드·FR 변경 없음
 
@@ -407,6 +408,27 @@ CLI 명령은 둘로 분리되지만(FR38.2·DQ-51) 모듈을 쪼개지 않는 �
 | `status(channels)` | `correct --status`(FR40.22) — stale 교정본 · **고아 교정본**(원본이 사라진 `fix/` 파일 = FR21.1 삭제 누락의 증거) · 죽은 규칙(적용 0건) 보고. **`doctor` 검사를 지금 만들지 않는 대신** 같은 판정을 여기 둔다 |
 | `reembed_estimate(plan)` | 재임베딩 예고(FR40.14) — 교정 대상 영상의 자막 청크 수 합(`subtitle_utils.chunk_by_srt` 재사용). 실측 기준선 **57편 / 1,151청크 (6,546의 17.6%)** |
 
+### 2.17 merger.py (신규, v5.17) — FR42.6~42.11·42.13·42.15
+
+| 항목 | 기능 |
+|---|---|
+| `merge_dirs(channel)` | `config.channel_dir(channel) / "merge"` 아래 `srt`·`txt`·`changes`·`turbo`·`state.json` 경로 조립. **`config.channel_subdirs()` 무확장**(FR40.4와 같은 이유 — `Extractor.__init__`이 통째로 `mkdir`). 생성은 쓸 때만 |
+| `align_spans(base_cues, turbo_segs)` | **시간 동기 스팬**(FR42.7, DQ-78) — 두 포인터로 골격 큐·전사 세그먼트를 시간순 누적, 끝 시각 차 ≤ `SYNC_TOL`(0.5초)에서 닫는다(상한 `SPAN_MAX_CUES` 8). 반환: `[{cue_idx:[…], base_text, turbo_text, start, end}]`. 전사가 비는 스팬은 `turbo_text=""`. 세그먼트는 **정확히 한 스팬**에 속한다(중복 없음) |
+| `similar(a, b)` | A 정규화(`corrector.normalize` 화이트리스트) + 공백·문장부호 제거 후 `difflib.SequenceMatcher.ratio()`; ≥ `SIM_KEEP`(0.92)면 동일 취급 |
+| `prefilter(span, rules)` | 결정적 선별(FR42.8) — 동일/유사 → `kept` · 사전 규칙 치환 + canonical이 전사에 존재 → `rule`(큐별 적용) · 그 외 → `llm` 후보 |
+| `judge_llm(batches, model)` | 선별된 스팬 20개/호출(FR42.9) — `anthropic.Anthropic()` → `beta.messages.create(model, output_config={format: json_schema}, fallbacks="default", betas=[server-side-fallback])`. 스키마: `{spans:[{id, lines:[str]}]}`. 줄 수 ≠ 큐 수·`refusal`·JSON 실패 → 그 스팬 `kept`. 키가 없으면 호출하지 않는다 |
+| `apply_numbers(span, lines)` | **전사에만 있는** 숫자 토큰(`_NUM_TOKEN_RE`, 전사 − 골격 차집합)이 있으면 **골격 줄 유지 + ` ⟦전사: <그 토큰들>⟧`**(FR42.10, `both`). 양쪽에 같은 숫자(`3D`)는 나열하지 않고, 전사 숫자가 골격의 부분집합이면 표기하지 않는다(카나리아 실측 후 정정 — 정밀도 우선). LLM 결과를 덮어쓴다 — 숫자는 LLM이 결정하지 않는다(DQ-79) |
+| `verify(base_cues, new_cues, turbo_text)` | FR42.11 ⓐ~ⓓ 큐 단위 원복(`reverted`) — 길이 [0.5×, 2×+10] · 결과 숫자 ⊆ 골격∪전사 · URL·타임코드 불변 · 타임스탬프 문자열 동일 |
+| `merge_video(channel, basename, turbo_srt, *, rules, use_llm)` | 영상 1편 — `corrector.pick_source(kind="srt")`로 골격 선택 → 정렬 → 선별 → LLM → 숫자 → 검증 → **회로차단**(커버리지 < 0.4 · reverted > 30% → `rejected`) → `merge/` 5종 기록 + state. 반환 요약 dict(`spans·kept·rule·llm·both·reverted·unjudged·rejected`) |
+| `load_state`/`video_status`/`pick_merge`/`forget_video` | FR40 `corrector`와 같은 모양 — mtime 캐시 · `{basename:{merged, changes, stale}}` · 병합 SRT/TXT 경로(없으면 `None`) · 5종 삭제(FR42.15). stale = `base_sha` ≠ 현재 골격 sha — **폴백하지 않는다**(DQ-81) |
+
+### 2.18 host_turbo.py (신규, v5.17) — FR42.4 호스트 전용
+
+호스트 `python3 -I host_turbo.py <run_dir>`로만 실행되는 stdlib 스크립트다(컨테이너 이미지에도 복사되지만 거기서는 쓰이지 않는다). `manifest.json`을 읽어
+항목마다 `whisper-cli -m <모델> -f <wav> -l <lang> --prompt <용어> -osrt -oj -of <run_dir>/<vid> -np -ml 60 -sow`를 실행하고 `host_result.json`에
+`{vid: {ok, seconds, returncode, stderr_tail}}`를 쓴다. 바이너리(`YT_WHISPER_CLI`)·모델(`YT_WHISPER_MODEL`) 부재는 **첫 호출 전에** 종료코드 2.
+`-ml 60 -sow`는 세그먼트를 짧게 끊어 골격 큐(2~3초)와의 시간 동기를 쉽게 하기 위한 것이다. VAD 모델 파일이 없어 `--vad`는 쓰지 않는다.
+
 ## 3. 데이터 플로우
 
 ### 3.1 채널 등록 + 추출 (`add URL`)
@@ -690,6 +712,47 @@ AUDIT_CHECKS 8종 순차 실행                      DOCTOR_CHECKS 10종 순차 
 
 ---
 
+### 3.15 턴보 전사 · 자막 비교 병합 (FR42, v5.17)
+
+```
+./yt.sh transcribe --engine turbo 채널 [--limit N]
+  ① 컨테이너  main.py transcribe --engine turbo --stage prepare
+       transcriber.select_targets  : state sub_type=none(primary) + meta auto/whisper 중 병합본 없음·stale(merge), 최신순, limit
+       transcriber.prepare_run     : bestaudio(_ydl_opts: 쿠키·딜레이) → ffmpeg 16kHz mono wav → output/.turbo/<run>/
+                                     <vid>.wav · <vid>.info.json · manifest.json(prompt = corrector.fixed_terms)
+  ② 호스트     python3 -I host_turbo.py output/.turbo/<run>      (Metal GPU, whisper-cli large-v3-turbo)
+       <vid>.srt · <vid>.json · host_result.json
+  ③ 컨테이너  main.py transcribe --engine turbo --stage ingest --run <run>
+       mode=primary → transcriber._save_primary (FR30 저장 경로: srt/·txt/·meta sub_type=whisper·origin transcribe·state·extract_log)
+       mode=merge   → merger.merge_video
+            골격 = corrector.pick_source(srt)  ──┐ 큐·타임스탬프 불변
+            align_spans(골격 큐, 전사 세그먼트)  │ 시간 동기 스팬
+            prefilter: kept / rule / llm 후보  │ 결정적
+            judge_llm(20개/호출, 키 있을 때만)   │ 줄 배열 JSON
+            apply_numbers: 숫자 충돌 → both     │ 결정적
+            verify → reverted / 회로차단        │
+            merge/ srt·txt·changes·turbo·state ─┘
+       run 디렉터리 삭제(--keep-run 제외)
+
+소비 (열람 전용 — DQ-80)
+  GET /videos                : merged · merge_changes · merge_stale (merger.video_status)
+  GET /subtitle?variant=merge: 병합 txt (없으면 fix 규칙 폴백, 응답 variant는 실제 값)
+  /export/markdown           : 같은 _txt_source
+  라이브러리 상세            : 교정본 → 원본 → 병합본 토글(병합본 있을 때만 3상태), 배지 🔀 병합 N건
+  kl_indexer · kl_query.get_full : **무변경**(인덱스는 교정본/원본 그대로)
+```
+
+- **GPU는 호스트에만 있다.** Docker Desktop(macOS)은 Metal을 노출하지 않으므로 컨테이너 안 전사는 CPU뿐이다. 그래서 전사만 호스트로
+  꺼내고, 네트워크(yt-dlp·쿠키)와 저장(state·meta)은 컨테이너에 남긴다 — 책임 경계가 파일(`output/.turbo/<run>/`) 하나다(DQ-76).
+- **큐 단위 비교는 성립하지 않는다.** 자동 자막은 2~3초 문장 중간 절단이고 전사 세그먼트 경계는 다르다. 두 포인터 시간 동기로 **같은 시간
+  범위를 덮는 텍스트끼리** 비교한다(DQ-78). 전사가 비는 스팬은 증거가 없으니 건드리지 않는다.
+- **LLM은 선별 뒤에만, 숫자는 LLM 밖에서.** 동일·유사·사전 규칙으로 걸러진 뒤 남은 스팬만 보내고(비용·오적용 둘 다 줄인다), 숫자 충돌은
+  LLM이 어느 쪽을 골랐든 결정적으로 양쪽을 쓴다 — 금융 코퍼스에서 숫자 오류는 되돌릴 수 없는 손해다(DQ-79).
+- **병합본은 열람 전용이다.** 인덱스에 넣으면 LLM 비결정 산출물이 지식층 정본이 되고(골든 샘플 회귀 불가), 전량 재임베딩이 따라온다.
+  사람이 토글로 비교해 본 뒤 신뢰가 쌓이면 인덱싱 편입은 별도 FR이다(DQ-80).
+
+---
+
 ## 4. 출력 폴더 구조
 
 ```
@@ -697,6 +760,7 @@ output/                              # 최상위 = "그룹 폴더" + "그룹 미
 ├── .cookie_status.json              # 쿠키 경고 상태 (FR19.2, 컨테이너 공유 — 위치 불변)
 ├── .migration.lock                  # 마이그레이션 중에만 존재 (FR35.10)
 ├── .migration_journal.json          # 이동 저널 (실패 시 역순 롤백, FR35.12)
+├── .turbo/<run_id>/                 # 턴보 전사 run 디렉터리 (FR42.3 — wav·info·manifest·전사 결과, ingest 성공 시 삭제)
 ├── AI LLM Wiki/                     # ← group (FR35.1) — 그 자체는 채널이 아니다
 │   ├── 두두감자/
 │   │   ├── srt/  txt/  desc/  meta/ # 자막·전문·설명·메타 (**원본 — 교정이 덮지 않는다**, FR40.3)
@@ -704,6 +768,10 @@ output/                              # 최상위 = "그룹 폴더" + "그룹 미
 │   │   │   ├── srt/  txt/           # 교정 SRT · 그에서 파생한 TXT
 │   │   │   ├── changes/             # <basename>.jsonl 변경 로그
 │   │   │   └── state.json           # src_sha256·rules_sha256·건수 (stale 판정)
+│   │   ├── merge/                   # 턴보 전사 병합 산출물 (FR42.13, v5.17 — 있을 때만 생성, 열람 전용)
+│   │   │   ├── srt/  txt/  changes/ # 병합 SRT · TXT · 스팬별 결정 로그
+│   │   │   ├── turbo/               # 원 전사 SRT (감사용)
+│   │   │   └── state.json           # base_sha·turbo_sha·계수 (stale은 배지만, DQ-81)
 │   │   ├── chroma/                  # 채널별 독립 KL (폴더 이동 시 함께 따라간다)
 │   │   ├── state.json               # 증분 상태
 │   │   ├── playlists.json           # video_id→재생목록 매핑 (FR15.1)
@@ -863,11 +931,11 @@ channels:
 | `POST /channels/rename` (v5.8 확장) | `{channel, new_name}` | `{ok, channel}` — 성공 시 **그 채널을 참조하는 스캔 캐시를 삭제**(FR36.8) | 400 이름 검증(FR35.4·FR7.9) / 404 미등록 / 409 중복·이름공간 충돌(FR35.6ⓒ)·작업 중(FR31.5) |
 | `POST /channels/group` | `{channel, group?}` | `{channel, group, moved: bool}` | 404 미등록 / **400 그룹명 검증 실패(FR35.4 — 디스크 무변경)** / **409 이름공간 충돌(FR35.6)·작업 중·마이그레이션 락(FR35.10)** / 500 이동 실패(보상 롤백 완료 여부를 `detail`에 명시) |
 | `POST /folders/rename` | `{old, new}` | `{old, new, channels: n, moved: bool}` | **400 이름 검증 실패** / **409 충돌·작업 중·락** / 500 이동 실패 |
-| `GET /subtitle` | `?channel=&basename=` | `{basename, text}` (txt 전문) | 400 경로탈출(`channel`·`basename` 양쪽 검사), 404 파일 없음 |
+| `GET /subtitle` | `?channel=&basename=&variant=fix|src|merge` | `{basename, text, chapters, variant, corrections, merge_changes, url}` (txt 전문 — `variant=merge`는 병합본, 없으면 `fix` 규칙 폴백, v5.17 FR42.14) | 400 경로탈출(`channel`·`basename` 양쪽 검사), 404 파일 없음 |
 | `GET /schedule` (v5.10) | – | `{enabled, interval_days, max_videos_per_cycle, last_run_at, next_due_at, skip_cycles, paused_reason, running, last_result, last_skip_at}` | – |
 | `POST /schedule` (v5.10) | `{enabled?, interval_days?, max_videos_per_cycle?}` (준 것만 갱신) | `GET /schedule`과 **같은 전체 상태** | 400 `interval_days ∉ {3,7,14,28}` · `max_videos_per_cycle ∉ [1,200]` — **409 없음**(FR37.14) |
 | `POST /schedule/run-now` (v5.10) | – | 202 `{queued:true, …상태}` | – (작업 중이어도 202 — 틱이 busy를 보고 알아서 미룬다, FR37.12·37.15) |
-| `GET /videos` | `?channel=` | `{videos:[{video_id,title,upload_date,basename,tickers,playlists,content_type,sub_type,duration,duration_string,**origin**,url}]}` (날짜 역순). `origin`은 meta의 값을 그대로 통과시키고 부재 시 `[]` (v5.12, FR39.8) | 400 채널 누락·경로탈출 |
+| `GET /videos` | `?channel=` | `{videos:[{video_id,title,upload_date,basename,tickers,playlists,content_type,sub_type,duration,duration_string,**origin**,corrected,corrections,correction_stale,**merged,merge_changes,merge_stale**,url}]}` (날짜 역순). `origin`은 meta의 값을 그대로 통과시키고 부재 시 `[]` (v5.12, FR39.8); `merged*`는 `merge/state.json`에서(v5.17, FR42.14 — 없으면 False·0) | 400 채널 누락·경로탈출 |
 
 **`POST /extract` 요청 판정 규칙 (전부 400 `{detail}`):**
 
@@ -1068,6 +1136,28 @@ channels:                          # 폴더보다 **우선**. 실측 무그룹 2
 > **`meta/*.json`·`state.json`·`channels.yaml` 스키마는 변경하지 않는다**(FR40.24ⓔ) — 교정 사실은 `fix/state.json`에만 있고
 > `GET /videos`가 그것을 읽어 `corrected`·`corrections`·`correction_stale`로 내려보낸다(FR40.16 — meta 백필 없음).
 
+### 5.13 턴보 전사 run · 병합 산출물 (FR42, v5.17)
+
+```
+output/.turbo/<run_id>/manifest.json
+{ "run_id": "20261226-120000", "engine": "turbo", "created_at": "...",
+  "items": [ { "vid": "...", "channel": "...", "basename": "...|null(primary는 ingest에서 계산)",
+               "lang": "ko", "mode": "primary|merge", "wav": "<vid>.wav", "info": "<vid>.info.json",
+               "prompt": "RAG, GraphRAG, …(corrector.fixed_terms)" } ] }
+output/.turbo/<run_id>/host_result.json      # 호스트가 쓴다
+{ "<vid>": { "ok": true, "seconds": 93.2, "returncode": 0, "stderr_tail": "" } }
+
+<채널>/merge/state.json
+{ "<basename>": { "engine": "turbo", "model": "ggml-large-v3-turbo", "llm_model": "claude-sonnet-5-5|null",
+                  "base_variant": "fix|src", "base_sha": "sha256", "turbo_sha": "sha256",
+                  "spans": 212, "kept": 150, "rule": 3, "llm": 44, "both": 9, "reverted": 6, "unjudged": 0,
+                  "created_at": "2026-12-26T12:34:56+09:00" } }
+<채널>/merge/changes/<basename>.json          # 스팬별 [{cues:[i…], start, end, base, turbo, result:[…], decision: kept|rule|llm|both|reverted}]
+```
+
+> `merged`·`merge_changes`·`merge_stale`은 `GET /videos`가 이 state에서 계산한다 — `meta/*.json` 스키마는 건드리지 않는다(FR39·FR40 선례).
+> `rejected`(회로차단) 영상은 `merge/` 파일 없이 state에 `{"rejected": "coverage 0.31"}`만 남아 다음 선정(FR42.2)에서 **다시 대상이 되지 않는다**.
+
 ## 6. 지식층 시스템: ChromaDB
 
 (v3.0과 동일 — 선택 근거·bge-m3·120초 청킹)
@@ -1099,6 +1189,10 @@ yt-subs/
 ├── scheduler.py           # FR37 주기 자동 추출 — 판정(decide_cycle)·계획(build_plan)·상태 파일·틱 스레드
 ├── video_access.py        # 멤버십 판정 공유 규칙 (FR13.7·17.6, DQ-38) — 의존성 없는 잎 모듈
 ├── selfcheck.py           # FR38 정합 감사·건전성 점검 — audit 8검사 · doctor 10검사 (읽기 전용, chromadb 미임포트)
+├── transcriber.py         # FR30·42 전사 — faster-whisper(CPU) · 턴보 run prepare/ingest · _save_primary
+├── merger.py              # FR42 자막 ↔ 전사 비교 병합 — 스팬 정렬·선별·LLM·숫자·검증·merge/ (잎 모듈)
+├── host_turbo.py          # FR42.4 호스트 전용(whisper-cli 루프, stdlib) — 컨테이너에서는 쓰이지 않는다
+├── glossary.py · corrector.py   # FR40 용어사전·교정
 ├── audit_waivers.yaml     # FR38.10 감사 예외 선언 (없으면 예외 0건)
 ├── dashboard/
 │   ├── server.py          # FastAPI (FR11·17~20)
@@ -1130,6 +1224,9 @@ yt-subs/
 ./yt.sh audit [--json] [--strict]         # 문서·코드 정합 감사 (FR38, output/ 불필요)
 ./yt.sh doctor [채널] [--json] [--strict] # 데이터 건전성 점검 (FR38, 읽기 전용 전수)
 ./yt.sh backfill-tickers [채널] [--apply] # 종목코드 재계산 (기본 dry-run, FR12.5)
+./yt.sh transcribe [채널] [--limit N]     # 무자막 Whisper 전사 (FR30, CPU small)
+./yt.sh transcribe --engine turbo [채널] [--video ID …] [--limit N] [--no-llm] [--keep-run] [--run ID]
+                                          # 턴보 전사 3단 파이프 + 비교 병합 (FR42, 호스트 whisper-cli 필요)
 ```
 
 사전 준비: `export ANTHROPIC_API_KEY=…`, (선택) `cookies.txt` 배치 — COOKIES_GUIDE.md.
@@ -1148,7 +1245,7 @@ yt-subs/
 > 검증은 번호가 없더라도 §9.1b에 전부 기록한다. **v5.6에서 V-U22~V-U27을 FR35·FR7.7~7.9용으로 선점**했다 —
 > 구현 시 `tests/test_unit.py`에 같은 번호의 섹션 헤더 주석을 **같은 커밋에서** 넣어야 정본이 성립한다.
 > **v5.8에서 V-U30~V-U31을 FR36용으로 선점**했다(문서 선행 — 구현 커밋이 같은 번호의 섹션 헤더를 넣는다). **v5.10에서 V-U33~V-U34를 FR37용으로 선점**했다(문서 선행 — 구현 커밋이 같은 번호의 섹션 헤더를 넣는다).
-> **v5.11에서 V-U35~V-U36을 FR38용으로 선점**했다(같은 규약). **v5.12에서 V-U37~V-U38을 FR39(영상 단위 출처 기록)용으로 선점**했고 **같은 버전에서 구현·테스트를 붙였다**(2026-09-27) — 위치 열의 `(구현 예정)` 표기는 제거됐다(그 표기는 `audit.vu-numbers`의 문서 선행 면제 조건이므로, 테스트가 생기면 반드시 지운다 — FR38.9). **v5.13에서 V-U39~V-U40을 FR40(자막 용어 교정)용으로 선점**했고 **같은 버전에서 구현·테스트를 붙였다**(2026-09-27) — 위치 열의 `(구현 예정)` 표기는 제거됐다. **v5.16에서 V-U41을 FR13.8(자동 자막 원어 트랙 우선)에 부여**하고 같은 커밋에서 테스트를 붙였다(2026-12-12). 다음 신규 번호는 **V-U42**이다.
+> **v5.11에서 V-U35~V-U36을 FR38용으로 선점**했다(같은 규약). **v5.12에서 V-U37~V-U38을 FR39(영상 단위 출처 기록)용으로 선점**했고 **같은 버전에서 구현·테스트를 붙였다**(2026-09-27) — 위치 열의 `(구현 예정)` 표기는 제거됐다(그 표기는 `audit.vu-numbers`의 문서 선행 면제 조건이므로, 테스트가 생기면 반드시 지운다 — FR38.9). **v5.13에서 V-U39~V-U40을 FR40(자막 용어 교정)용으로 선점**했고 **같은 버전에서 구현·테스트를 붙였다**(2026-09-27) — 위치 열의 `(구현 예정)` 표기는 제거됐다. **v5.16에서 V-U41을 FR13.8(자동 자막 원어 트랙 우선)에 부여**하고 같은 커밋에서 테스트를 붙였다(2026-12-12). 다음 신규 번호는 **V-U45**이다.
 > **v5.11 이후 이 포인터는 손으로만 관리되지 않는다** — `audit.next-pointers`(FR38.11)가 이 문장의 값과 실제 최대값+1을 대조한다(DQ-54).
 
 #### 9.1a 번호 부여 항목 (V-U1~V-U40)
@@ -1198,8 +1295,11 @@ yt-subs/
 | V-U39 | **⚠ 오적용 방어 골든 샘플**(FR40.5·40.8~40.10·40.20) — 실측에서 온 픽스처로 고정한다: ⓐ `디어` 규칙이 사전에 있어도 **`아이디어`·`소셜 미디어`·`드디어`·`옵시디어`가 변하지 않는다**(실측 617건/192편 전량 오탐) ⓑ `레그` 규칙(`left_exclude:["텔"]`)에서 **`텔레그램`은 불변**이고 `에이전틱 레그를` → `에이전틱 RAG를`(조사 보존) ⓒ **큐 경계를 넘는 배제 문맥** — "하네스는"(큐 n) / "강아지 용품에서 온 말"(큐 n+1)이 **문장 창으로 배제**되고, 같은 규칙이 배제 문맥 없는 큐에서는 적용된다(창 없이 큐만 보면 이 케이스는 반드시 실패한다) ⓓ 조사 결합 `레그를`·`레그에`·`레그는` ⓔ **큐 수·타임스탬프 문자열 동일** + 숫자·URL·타임코드 불변 + 길이 변화율 상한 위반 큐 **원복**(`status:"reverted"`) ⓕ **사전 스키마 위반**(배제·요구 조건이 하나도 없는 `variants`)이 **로드 단계에서 `ValueError`** — 불변식 자체를 시험한다(FR39.6 선례) ⓖ 파일 회로차단 — **C 변경 큐** 비율이 상한을 넘는 합성 입력에서 **교정본을 쓰지 않고**, A만으로 큐 전부가 바뀐 입력은 hold하지 않는다(v5.14, DQ-73 — 같은 파일에서 C 10큐는 통과·11큐는 hold) ⓘ 인라인 서식 태그 `&lt;b&gt;…&lt;/b&gt;`·`<font …>`가 A에서 제거되고 열거 밖 `<…>`는 남는다(FR40.7ⓓ) ⓗ **결정성** — 같은 입력·같은 사전을 2회 돌려 바이트 동일 | FR40.5·40.8~40.10·40.20·DQ-64~DQ-66 | `tests/test_unit.py` §V-U39 + `tests/fixtures/correction/` (구현됨 — `test_correction_golden_sample_bytes`·`test_correction_false_positives_stay_untouched`·`test_correction_left_exclude_and_josa`·`test_correction_window_exclude_crosses_cue_boundary`·`test_correction_confidence_high_only`·`test_correction_normalize_whitelist`·`test_correction_reverts_forbidden_changes`·`test_correction_protects_fixed_terms`·`test_correction_file_circuit_breaker`·`test_correction_circuit_breaker_counts_c_only`·`test_correction_is_deterministic`·`test_glossary_rejects_unguarded_variant`·`test_glossary_rules_hash_tracks_conditions`·`test_glossary_survey_measures_false_positives`) |
 | V-U40 | **원본 불변 · 소스 선택 · stale**(FR40.3·40.4·40.6·40.11~40.15) — 임시 채널 픽스처에서: ⓐ **원본 `srt/`·`txt/` 파일의 sha256·mtime이 교정 전후 동일**(선언이 아니라 관찰 — 이 항목이 깨지면 기능을 내지 않는다) ⓑ `apply=False`(기본)가 **한 바이트도 쓰지 않는다**(`fix/` 미생성) ⓒ `fix/txt` == `subtitle_utils.srt_to_txt(fix/srt)`(같은 함수 재사용, FR23 규칙 동일) ⓓ `changes.jsonl` 스키마 — `applied`/`excluded`/`reverted` 3상태와 `stage` `"A"`/`"C"` ⓔ **`pick_source` 3케이스** — 교정본 없음 → 원본 · 신선한 교정본 → 교정본 · **원본 sha 변경(재추출 모사) → 원본 폴백** · **`rules_sha256` 변경 → 원본 폴백** ⓕ `glossary.resolve` 3층 — `channels`가 `groups`를 **덮고**, 둘 다 없으면 `default`, `역배열1`처럼 `common`만인 것이 정상 ⓖ **`config.channel_subdirs()`에 `fix` 계열 키가 없다**(`Extractor.__init__`의 `mkdir` 순회로 116채널에 빈 디렉터리가 생기지 않음 — 회귀 고정) ⓗ `status()`가 stale·고아(원본 없는 교정본)·죽은 규칙(적용 0건)을 보고 | FR40.3~40.4·40.6·40.11~40.15·DQ-67~DQ-70 | `tests/test_unit.py` §V-U40 (구현됨 — `test_correction_never_touches_originals`·`test_correction_dry_run_writes_nothing`·`test_correction_outputs_and_change_log`·`test_pick_source_falls_back_on_stale`·`test_indexer_reads_corrected_body_but_globs_originals`·`test_glossary_resolve_three_layers`·`test_channel_subdirs_has_no_fix_key`·`test_correction_status_reports_stale_orphan_dead`·`test_delete_video_removes_fix_outputs`·`test_subtitle_endpoint_variant_toggle`·`test_frontend_consumes_correction_shape`) |
 | V-U41 | **자동 자막 원어 트랙(`-orig`) 우선**(FR13.8·FR1.2) — 실측 모양의 `automatic_captions` 픽스처로: ⓐ `ko`(`tlang=ko`)·`ko-orig`가 함께 있으면 **`ko-orig`**(URL에 `tlang=` 없음)를 고른다 — 결함의 재현 ⓑ 수동 자막(lang→en)은 원본 자동 자막보다 먼저(FR1.2 불변) ⓒ `ko-orig` 없으면 `en-orig`, 그것도 없으면 **어느 `*-orig`든**(정렬 순 결정적, DQ-75) ⓓ `-orig` 키가 전혀 없는 구형 응답은 기존처럼 `ko`→`en`(호환), 비었거나 `None`이면 `(None, "none")` 예외 없음 ⓔ 실측 전제(`ko` URL에 `tlang=`, `ko-orig`에 없음)를 테스트가 들고 있어 yt-dlp 키 규약이 다시 바뀌면 여기서 깨진다 | FR13.8·FR1.2·DQ-75 | `tests/test_unit.py` §V-U41 (`test_pick_subtitle_prefers_orig_over_translated_same_lang`·`test_pick_subtitle_manual_still_first`·`test_pick_subtitle_fallback_lang_orig_before_other_orig`·`test_pick_subtitle_translated_is_last_resort_and_none`·`test_pick_subtitle_live_shape_from_measurement`) |
+| V-U42 | **병합 핵심 결정성**(FR42.6~42.11) — 합성 골격 SRT(2~3초 큐) + 합성 전사 세그먼트로: ⓐ `align_spans`가 세그먼트를 중복 없이 스팬에 배정하고 끝 시각 동기(0.5초)·상한 8큐를 지킨다 ⓑ 동일·유사(≥0.92)·공백부호 차이는 `kept` ⓒ 사전 규칙 + 전사 canonical 존재 → `rule`, 조사 보존 ⓓ 숫자 토큰 충돌은 LLM 결과를 덮고 `⟦전사: …⟧` 양쪽 표기(`both`) ⓔ `verify` — 길이 범위·숫자 포함 관계·URL 위반 큐 원복, 큐 수·타임스탬프 불변 ⓕ 커버리지 < 0.4 · reverted > 30% → `rejected`(파일 미기록) ⓖ LLM mock — 줄 수 불일치·refusal은 `kept`, 키 없으면 호출 0회 ⓗ `merge/` 5종 생성·`load_state`·`video_status`·stale(골격 sha 변경 후에도 `pick_merge`가 경로를 돌려준다) | FR42.6~42.11·42.13·DQ-77~79·81 | `tests/test_unit.py` §V-U42 |
+| V-U43 | **턴보 run prepare/ingest**(FR42.2~42.5) — yt-dlp·ffmpeg·호스트를 mock으로: ⓐ `select_targets`가 `none`을 primary, `auto/whisper` 중 병합본 없음·stale을 merge로 최신순·limit, `manual`은 제외(`--video`면 포함) ⓑ `prepare_run`이 `output/.turbo/<run>/`에 wav·info.json(formats 제거)·manifest.json(prompt에 사전 용어) ⓒ `ingest_run` primary → FR30과 동일 산출(`sub_type=whisper`·origin `transcribe`·state·extract_log), merge → `merge/` + 원본·교정본 바이트 불변 ⓓ host_result 실패 항목은 건너뛰고 나머지 진행 ⓔ 성공 run 삭제, `--keep-run` 유지 | FR42.2~42.5·42.16·DQ-76 | `tests/test_unit.py` §V-U43 |
+| V-U44 | **소비·삭제 정합**(FR42.14~42.15) — `list_videos`가 `merged`·`merge_changes`·`merge_stale`을 싣고 병합본 없는 채널은 전부 False·0 · `_txt_source(variant="merge")`가 병합 txt를 고르고 없으면 `fix` 규칙으로 폴백하며 응답 `variant`가 실제 값 · `delete_video`가 `merge/` 5종을 함께 지운다(고아 0) | FR42.14~42.15·DQ-80 | `tests/test_unit.py` §V-U44 |
 
-기준선: 2026-12-12 기준 `./yt.sh test` = **273 passed / 2 skipped** (v5.16 V-U41 자동 자막 원어 트랙 우선 +5 — v5.14 V-U39 `test_correction_circuit_breaker_counts_c_only` +1 — FR39 영상 단위 출처 기록 V-U37·V-U38 + FR38 정합 감사·건전성 점검 V-U35·V-U36 + FR37 주기 자동 추출 V-U33·V-U34 +
+기준선: 2026-12-26 기준 `./yt.sh test` = **281 passed / 2 skipped** (v5.17 V-U42~44 턴보 전사·자막 비교 병합 +8 — v5.16 V-U41 자동 자막 원어 트랙 우선 +5 — v5.14 V-U39 `test_correction_circuit_breaker_counts_c_only` +1 — FR39 영상 단위 출처 기록 V-U37·V-U38 + FR38 정합 감사·건전성 점검 V-U35·V-U36 + FR37 주기 자동 추출 V-U33·V-U34 +
 FR37 QA 결함 수정분 포함. skip 2건은 컨테이너 이미지에 node가 없는 node 실행 테스트 —
 `fmtDuration`(FR20.6)과 출처 배지·필터(FR39.9), 둘 다 호스트 node 22에서 통과 확인).
 
@@ -1259,6 +1359,7 @@ V-I5 재추출 갱신 · V-I6 2컬렉션 생성 · V-I7 채널 격리 · V-I8 �
 | V-D24 | **자막 용어 교정 실데이터 1회 (FR40)** — 실제 `output/`에서: ① `./yt.sh terms "AI LLM Wiki" --from 시드파일`이 **`디어` = reject**(어절 분포에 `아이디어` 377) · **`레그` = 152건 `텔레그램`**을 보고하고 `git status` clean·`output/` 바이트 불변 ② `./yt.sh correct` **dry-run이 아무것도 쓰지 않는다**(`fix/` 미생성) 그리고 계획이 **교정 대상 57편 / 변경 359건 / 재임베딩 1,151청크**와 같은 규모로 나온다(실측 기준선 — 사전 확정 결과에 따라 달라지면 그 차이를 근거와 함께 기록한다) ③ `--apply` 후 **원본 `srt/`·`txt/` 561편의 sha256이 전부 불변** ④ `./yt.sh index`가 **교정된 영상만 재임베딩**한다(FR33 증분 — 미교정 504편은 스킵 로그) ⑤ `./yt.sh doctor`의 `index-coverage` 발견 건수가 **변하지 않는다**(교정본을 글롭하지 않는다는 DQ-68의 실증 — 504건 경고가 나오면 설계가 틀렸다) ⑥ 검색 대조 — `RAG`·`Harness`·`Ingest` 질의가 교정 전 0건에서 교정 후 히트, `텔레그램` 영상이 `RAG` 결과에 **섞이지 않는다** ⑦ 라이브러리에 교정 배지·변경 건수가 뜨고 `variant=src` 토글로 원본과 대조된다 ⑧ 해당 채널 1편을 `reextract`로 원본을 덮은 뒤 **그 영상이 stale로 폴백**되고 `correct --status`가 그것을 보고한다 ⑨ `fix/`를 지우면 다음 인덱싱이 **원본 본문으로 복귀**한다(되돌리기 = 디렉터리 삭제) ⑩ `./yt.sh audit` 오류 0·경고 0 유지 · `doctor` 발견 건수 불변(FR40.22 — 새 검사 없음) | 위 10항목 전부 관찰 일치 | ⏳ 미검증 (FR40 구현 시) |
 | V-D25 | **채널 목록 표·정렬·스크롤 (FR41)** — 실브라우저(채널 338개·미분류 240 실데이터): ① 라이브러리 탭에서 📁 폴더 섹션·제목 필터 줄·영상 목록·자막 패널이 **잘리지 않고 보인다**(채널 목록은 자체 스크롤) ② 라이브러리·추출 두 탭의 목록이 표이고 열이 **채널·추출·🔒·무자막·최근 추출일·메모·동작** ③ "최근 추출일" 머리글 클릭 → 오름차순, 재클릭 → 내림차순에 당일 추출 채널(`laofus`)이 **최상단**, `last_extracted` 없는 채널은 양방향 모두 **끝** ④ 같은 정렬이 펼친 폴더 섹션 표에도 적용되고 접기·전체 보기는 그대로 ⑤ 추출 탭 행 클릭 → 스캔 시작, 📝·✏️·⏭ 클릭은 **스캔이 시작되지 않는다** ⑥ 메모 저장(`refreshChannelViews`) 후 정렬·접기·선택 상태 유지 ⑦ `pytest`·`audit` 기준선 무변동(백엔드 무변경) | FR41.1~41.5 | (구현됨 — 2026-11-22 실브라우저 확인) |
 | V-D26 | **자동 자막 원어 트랙 카나리아 (FR13.8)** — 재빌드·`serve --detach` 교체 후 실영상 1편(`AluywQOiGE0`, 2026-12-06~12 매일 429였던 한국어 영상)을 `POST /extract`로 추출: ① `stats.new=1`·`error=0`·429 이벤트 0 ② `srt/`·`txt/` 생성, 자막 본문이 한국어 원문(번역 아님) ③ 컨테이너 로그에 `[jsc]` n-challenge 오류·`429` 문구 없음 ④ 이어서 12-11 02:30에 429였던 두 번째 영상(`vXrTBF366WA`)도 `new=1`·`error=0` — **2026-12-12 실측 ①~④ 전부 통과, 상세 `_workspace/57_fr13_8_qa.md`**. 수동 자막 영상의 실영상 회귀는 돌리지 않았고 V-U41ⓑ(단위)가 대신한다 | FR13.8 | curl 수동 |
+| V-D27 | **턴보 전사·병합 카나리아 (FR42)** — 재빌드 후 실채널 1편(`--video`)으로 `./yt.sh transcribe --engine turbo`: ① prepare가 `output/.turbo/<run>/`에 wav·manifest ② 호스트 `whisper-cli`가 Metal로 전사(로그에 `ggml_metal` 초기화, 소요 기록) ③ ingest가 `merge/` 5종 생성, 원본·교정본 sha 불변 ④ `GET /videos`에 `merged:true`·건수, `/subtitle?variant=merge` 본문이 원본과 다르고 `⟦전사:` 표기는 숫자 충돌 스팬에만 ⑤ 라이브러리 토글 3상태 ⑥ run 디렉터리 삭제. LLM 키 없으면 규칙만으로 돌고 경고 1회 — 그 경우 ④의 차이는 rule 스팬뿐 | FR42 | 수동(CLI + curl + 브라우저) |
 > **2026-08-08 FR21 실검증**: `POST /videos/delete`·`POST /channels/delete`를 합성 테스트 채널(등록·인덱싱까지 완료한
 > 가짜 영상 1건)로 검증 — 실채널 데이터는 전혀 건드리지 않았다. 스캔 진행 중 삭제 시도 시 409 확인(FR21.4).
 > FR21.3(클립보드 복사 버튼)은 코드 리뷰·DOM/이벤트 배선까지 확인했으나, Clipboard API 권한 프롬프트가
@@ -1360,6 +1461,13 @@ V-I5 재추출 갱신 · V-I6 2컬렉션 생성 · V-I7 채널 격리 · V-I8 �
 | DQ-73 | 파일 회로차단은 **C 단계 변경 큐만** 센다 — A 정규화는 계수에서 제외하고 C 비율 상한은 5% → **10%** | 회로차단(FR40.10)의 목적은 "잘못된 광역 **규칙** 하나"가 코퍼스를 한 번에 망치는 것을 막는 것이다. A 정규화는 규칙이 아니라 화이트리스트 4종(엔티티·인라인 서식 태그·`>>`·열거 사운드 태그)이고 그 자체가 큐 단위 검증(길이·숫자·URL·타임코드)과 `CorrectionError`(큐 수·타임스탬프)를 받는다. 실측(2026-10-31, `_workspace/48_a1_hold_survey.md`)에서 hold 34편 중 **31편이 C 변경 0건이거나 상한 이하**였고 A만으로 걸렸다 — `&gt;&gt;` 포함 56편 중 28편 hold·28편 통과였으며 둘을 가른 것은 품질이 아니라 **마커 밀도(채널의 자막 스타일)**다. 그 결과 정규화가 가장 필요한 파일(`txt/`·청크에 `&gt;&gt;` 리터럴 184회)이 정규화에서 빠지는 **역선택**이 생겼다. 대안 기각: ⓐ 영상별 승인 경로는 DQ-71(hold는 규칙 단위, 영상 단위 병목 기각)과 충돌한다 ⓑ A에 별도 완화 상한을 두는 것은 뉴스형 자막에서 A 변경이 100%에 달하는 것이 **정상**이라 의미 있는 값이 없다. 상한 10%는 C 전용 hold 3편이 **용어가 영상 주제**(제목이 "RAG 핵심 원리"·"Graphify 개념")라 5.2~8.4%였기 때문이며, 통과 179편의 변경 비율 분포(90p 2.7%·최대 22%는 9큐 파일의 바닥값 효과)에서 10%는 여전히 꼬리 밖이다. 1차 방어는 여전히 스키마(`word_exact` 강제, DQ-65)와 사람 확정 사전(FR40.6)이고 회로차단은 2차다. **같은 논리로 큐 단위 검증 ⓑ~ⓓ(길이·숫자·URL·`fixed`)도 A를 면제한다** — 구현 중 실측에서 태그 제거를 넣자 `<b>` 영상 408/408큐가 길이 검사(영문 큐가 짧아 태그 17자 삭제 = 30% 초과)로 전부 원복돼 교정 0이 됐고, 코퍼스 전체 원복 1,008큐 중 **1,003큐가 A**(C는 5큐)였다. A는 열거 토큰의 삭제·복원뿐이라 길이·숫자 검사는 참 양성을 낼 수 없다(`&#39;`·`<font color="#fff">`의 숫자가 걸리는 것도 오탐). ⓐ(큐 수·타임스탬프)는 원본 대비로 유지하고, 원복은 A 결과까지만 되돌려 C만 물러난다. 기존 교정본 16편의 짧은 큐 수십 개가 추가로 정규화되고 그 청크만 재임베딩된다. `ENGINE_VERSION`을 2로 올린다 — 기존 교정본은 `is_fresh`에서 stale → 원본 폴백되며 `correct --apply` 재실행으로 복구한다(인라인 태그가 있는 원본은 실측 1편뿐이라 나머지는 바이트 동일 산출 → FR33 증분 재임베딩 0) (FR40.7ⓓ·40.10) |
 | DQ-74 | 채널 목록을 표로 바꾸되 **폴더 섹션을 유지하고 섹션마다 표 1개**, 정렬은 **클라이언트·탭 단위·섹션 안**에서만 | 평면 단일 표(폴더 열 하나)로 가면 FR25.4·25.9가 규정한 접기 상태·"처음 보는 폴더는 접힘"·전체 보기(폴더 영상 병합)·헤더 집계가 전부 자리를 잃고, 검색 유입 채널(FR34)은 폴더가 곧 검색어라 섹션이 **의미 단위**다. 실측 분포(미분류 240/338 = 71%)상 섹션 안 정렬로 "최근 추출 채널 찾기"는 해결된다. 정렬을 서버(`/channels/stats?sort=`)에 두지 않는 이유: 응답 338행 전부를 이미 한 번에 받고 있어 왕복이 늘기만 하며, 두 탭이 같은 응답을 각자 정렬해야 한다. 빈 값을 끝에 두는 규칙은 `last_extracted`가 비어 있는 채널(등록만 되고 추출 0)이 내림차순 최상단을 차지하는 것을 막기 위함이다. 스크롤 결함은 **컨테이너 자체 스크롤**로 고친다 — `body`·`.view`의 `overflow: hidden`을 풀면 질의 탭 채팅·라이브러리 2열(`.lib-body` grid)의 높이 계산이 무너진다. 기본 정렬을 "최근 추출일 내림차순"으로 바꾸지 않은 이유: 머리글을 누르기 전 화면 순서가 바뀌면 등록 순에 익숙한 사용자가 채널을 잃는다 — 정렬은 **명시적 클릭**으로만 (FR41.1·41.3·41.4) |
 | DQ-75 | 자동 자막은 **원어 트랙(`-orig`)을 원어 불문 우선**하고, `<lang>` 번역 트랙은 **`-orig` 키가 없는 응답의 최후 폴백**으로만 둔다. `sub_type` 값은 늘리지 않는다 | **기존 결함(2026-12-12 확정).** 2026-12-06부터 매일 자막 요청이 429였고 12-09에는 연속 5회 회로차단(FR13.5)으로 15채널을 건너뛰었다. 세 가설을 차례로 기각했다 — ⓐ 쿠키: 12-08 재내보내기 후 `/cookies` 경고 없음인데 429 지속, **쿠키 없는 임시 컨테이너도 429** ⓑ yt-dlp 노후: 2026.10.26→2026.12.06 재빌드로 `[jsc]` n-challenge 오류는 사라졌지만 429 지속 ⓒ 빈도: 3일 냉각 뒤 첫 요청도 7초 만에 429. 결정 실험: 같은 영상(`AluywQOiGE0`, 한국어)의 `automatic_captions["ko"]` URL은 `lang=en&tlang=ko`(번역)이고 `["ko-orig"]`는 `lang=ko`(원본)였으며, **같은 쿠키·IP·시각에 `ko`=429 ↔ `ko-orig`=200(WEBVTT 102KB)**. yt-dlp#13831(open)이 "429는 자동 번역 트랙만"이라 확인하고, yt-dlp 커밋 #15156이 `-orig` 라벨을 도입했다 — 즉 **키 의미가 바뀐 것**이지 우리 요청 빈도·인증의 문제가 아니었다. **원어 불문 원본**을 택한 이유: 번역 트랙은 지금 받을 수 없고, 교정(FR40)·검색은 원문이 정확하다(번역은 STT 오류 위에 MT 오류가 겹친다). 번역 트랙을 완전히 버리지 않은 이유: `-orig` 키가 없는 응답(구형 yt-dlp·일부 영상)에서 자막을 잃지 않기 위한 호환이다. `sub_type`에 `auto_orig` 같은 값을 더하지 않은 이유: `META_SCHEMA` 확장·소비 UI·`doctor` 필드 일반화 신호(FR38)까지 번지는데, 원본/번역 구분은 **URL의 `tlang=` 유무**로 언제든 사후 판정 가능하다(소비 UI 없는 필드 금지 — `note`·`tickers` 전례). **교훈**: 외부 라이브러리의 **딕셔너리 키 의미**는 버전 간 계약이 아니다 — 트랙 선택은 키 이름이 아니라 **URL의 속성**(`tlang` 유무)으로도 검증할 수 있게 V-U41ⓔ에 전제를 적어 두었다 (FR13.8·FR1.2·FR13.5·FR14) |
+| DQ-76 | 턴보 전사는 **호스트 GPU에서, CLI 3단 파이프**로 — 호스트 상주 서비스·포트 없음 | Docker Desktop(macOS)은 Metal을 컨테이너에 노출하지 않아 컨테이너 안 large-v3-turbo는 CPU로 영상당 수십 분이다. 대안 ⓐ 호스트 HTTP 사이드카는 상시 프로세스·포트·인증·버전 관리가 늘고 ingest-kl와 공유하는 컨테이너 운용 모델(serve 하나)을 깨뜨린다. ⓑ CLI 파이프는 책임 경계가 `output/.turbo/<run>/` 파일 하나이고 어느 단이 실패해도 재개(`--run`)가 된다(사용자 선택 2026-12-26). 호스트 `whisper-cli`는 wav·flac·mp3·ogg만 읽고 호스트에 yt-dlp가 없으므로 다운로드·16kHz 변환은 컨테이너가 한다 |
+| DQ-77 | 병합 **골격은 지금 사용자가 보는 자막**(`pick_source` — 교정본 우선)이고 **큐 수·타임스탬프는 불변**, 원본·교정본은 건드리지 않는다 | 전사를 골격으로 삼으면 유튜브 자막의 타임스탬프·챕터·청크 경계(FR6)와 어긋나고, 전사 자체의 고유명사 오류가 그대로 정본이 된다. 유튜브 자막을 골격으로 두면 바뀌는 것은 본문뿐이라 FR40의 검증(큐 수·타임스탬프·숫자·URL)을 그대로 재사용할 수 있고, 되돌리기는 `merge/` 삭제다(FR40.3 원본 불변 원칙 계승) |
+| DQ-78 | 비교 단위는 **시간 동기 스팬**(두 포인터, 끝 시각 차 ≤ 0.5초, 상한 8큐) | 자동 자막 큐는 2~3초·문장 중간 절단(실측)이고 whisper 세그먼트 경계는 다르다. 큐 ↔ 세그먼트 1:1은 성립하지 않고 전체 텍스트 정렬은 비용·복잡도가 크다. 같은 시간 범위를 덮는 텍스트끼리 비교하면 경계 어긋남이 스팬 안에서 흡수된다. 상한 8큐는 LLM 입력 단위를 문장 수준으로 묶기 위한 것 |
+| DQ-79 | LLM은 **규칙 선별 뒤 남은 스팬만**(20개/호출, 영상당 400 상한) 판정하고, **숫자 충돌은 LLM 밖에서 결정적으로 양쪽 표기**한다 | 동일·유사·사전 규칙으로 걸러지는 스팬이 대부분이라 비용·오적용을 함께 줄인다. 숫자는 금융 코퍼스에서 되돌릴 수 없는 손해라 비결정 산출(LLM)에 맡기지 않는다 — 골격 줄을 유지하고 ` ⟦전사: …⟧`를 붙여 사람이 판단한다(사용자 선택: 규칙 선별 + LLM 판정, 숫자는 양쪽). 키가 없으면 규칙만으로 완결된다(실측: 호스트·컨테이너 모두 키 비어 있음) |
+| DQ-80 | 병합본은 **열람 전용** — `GET /subtitle?variant=merge`·라이브러리 토글·Markdown만, 인덱싱·`get_full`(질의·요약 입력) 무변경 | 인덱스에 넣으면 LLM 비결정 산출물이 지식층 정본이 되고(FR40처럼 골든 샘플 회귀로 지킬 수 없다) 본문이 바뀐 영상 전부가 재임베딩된다. 먼저 사람이 토글로 원본·교정본·병합본을 비교해 신뢰를 쌓고, 인덱싱 편입은 별도 FR로 결정한다(사용자 선택 2026-12-26) |
+| DQ-81 | stale 병합본은 **폴백하지 않고 배지**(`merge_stale`)로 알린다 | FR40 교정본은 재생성이 공짜(결정적·네트워크 0)라 stale이면 원본으로 폴백해도 잃는 것이 없다. 병합본은 GPU 수 분 + LLM 호출이 든 산출물이라 골격이 재추출로 바뀌었다는 이유로 숨기면 비용만 버린다 — 열람은 두고 배지로 알린 뒤 다음 선정(FR42.2)에서 자동으로 재대상이 된다 |
+| DQ-82 | FR30 결함 수정은 **`av<16` 핀** | faster-whisper 1.2.1(PyPI 최신)이 `av.open(..., metadata_errors="ignore")`를 호출하는데 PyAV 19가 그 인자를 제거해 컨테이너의 모든 CPU 전사가 즉시 실패했다(실측). 상류 main에 조건부 수정이 있으나 미릴리스. 대안 ⓐ 소스 패치/포크는 공급망 점검 대상이 늘고 ⓑ PCM numpy 직접 공급은 디코딩 코드를 우리가 떠안는다. 공식 레지스트리의 마지막 호환 메이저(15.1.0) 핀이 가장 작은 변경이며, 릴리스 후 핀 제거를 NEXT_TODO에 둔다 |
 
 ---
 

@@ -57,16 +57,40 @@ def cmd_run(args):
 
 
 def cmd_transcribe(args):
-    """무자막(sub_type=none) 영상 Whisper 전사. FR30.1"""
-    from transcriber import Transcriber
+    """무자막(sub_type=none) 영상 Whisper 전사(FR30.1) · 턴보 run prepare/ingest(FR42)."""
+    import transcriber as tr
     from channel_registry import ChannelRegistry
     reg = ChannelRegistry()
+    engine = getattr(args, "engine", "faster") or "faster"
+    if engine == "turbo":
+        # 컨테이너는 prepare·ingest 두 단만 맡는다 — 전사(호스트 whisper-cli)는 yt.sh가 사이에 끼운다(DQ-76)
+        stage = getattr(args, "stage", None)
+        if stage == "ingest":
+            if not args.run:
+                raise SystemExit("--stage ingest 에는 --run ID 가 필요합니다.")
+            tr.ingest_run(reg, args.run, use_llm=not args.no_llm, keep_run=args.keep_run)
+            return
+        if stage != "prepare":
+            raise SystemExit("--engine turbo 는 ./yt.sh transcribe 를 통해 실행하세요 "
+                             "(컨테이너 직접 호출은 --stage prepare|ingest 필요).")
+        if args.video and not args.channel:
+            raise SystemExit("--video 는 채널과 함께 지정하세요.")
+        targets = bulk_targets(reg, args.channel)
+        if not targets:
+            log.info("등록된 채널이 없습니다. './yt.sh add URL' 로 추가하세요.")
+            return
+        limit = args.limit if args.limit is not None else tr.DEFAULT_LIMIT
+        res = tr.prepare_run(reg, targets, limit=limit, videos=args.video or None,
+                             run_id=args.run or None)
+        # yt.sh가 이 줄을 읽어 run_id를 잇는다 — 형식을 바꾸지 않는다
+        print(f"TURBO_RUN_ID={res['run_id']} ITEMS={res['items']}", flush=True)
+        return
     targets = bulk_targets(reg, args.channel)
     if not targets:
         log.info("등록된 채널이 없습니다. './yt.sh add URL' 로 추가하세요.")
         return
     for name in targets:
-        Transcriber(reg.get(name)).run(limit=args.limit)
+        tr.Transcriber(reg.get(name)).run(limit=args.limit)
 
 
 def cmd_review(args):
@@ -536,9 +560,16 @@ def build_parser():
     sp.add_argument("--limit", type=int, help="카나리아 실행: 최대 N개 영상만 처리")
     sp.set_defaults(func=cmd_run)
 
-    sp = sub.add_parser("transcribe", help="무자막 영상 Whisper 전사 (FR30)")
+    sp = sub.add_parser("transcribe", help="무자막 영상 Whisper 전사 (FR30) · --engine turbo 비교 병합 (FR42)")
     sp.add_argument("channel", nargs="?")
-    sp.add_argument("--limit", type=int, help="최대 N개만 전사")
+    sp.add_argument("--limit", type=int, help="최대 N개만 (turbo 기본 10)")
+    sp.add_argument("--engine", choices=["faster", "turbo"], default="faster",
+                    help="faster=컨테이너 CPU(FR30) · turbo=호스트 whisper-cli 3단 파이프(FR42)")
+    sp.add_argument("--stage", choices=["prepare", "ingest"], help="(turbo, 내부용) 컨테이너 단계")
+    sp.add_argument("--run", help="(turbo) run ID — 재개·ingest 대상")
+    sp.add_argument("--video", action="append", help="(turbo) 특정 영상 ID만 (반복 가능, manual 포함)")
+    sp.add_argument("--no-llm", action="store_true", help="(turbo) LLM 판정 없이 규칙 선별만")
+    sp.add_argument("--keep-run", action="store_true", help="(turbo) 성공해도 run 디렉터리 유지")
     sp.set_defaults(func=cmd_transcribe)
 
     sp = sub.add_parser("review", help="품질 검토")

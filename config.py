@@ -109,6 +109,9 @@ CONSECUTIVE_429_LIMIT = 5      # 연속 429 N회 발생 시 추출 자동 중단
 import os as _os
 WHISPER_MODEL   = _os.environ.get("WHISPER_MODEL", "small")   # tiny/base/small/medium…
 WHISPER_COMPUTE = "int8"       # CPU 전용 — ARM64에서 안정적
+# 빈약 자동 자막(FR42.17, DQ-83): 공백 제외 글자 수 ÷ 영상 길이(분)가 이 값 미만인 자동 자막은
+# 무자막처럼 턴보 전사가 1차 자막이 된다. 실측(자동 3,457편): 0~30 = 36편 · 30~60 = 0편 · 중앙값 398
+SPARSE_AUTO_CPM = 30
 
 # ─── 품질 검토 임계값 ────────────────────────────────────────────────────────
 MIN_WORD_COUNT     = 30

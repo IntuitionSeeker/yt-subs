@@ -1,8 +1,8 @@
 # REQUIREMENTS — YouTube 자막 수집 · 지식층 파이프라인
 
-> **버전:** v5.17  
+> **버전:** v5.18  
 > **작성일:** 2026-08-09  
-> **연계 문서:** DESIGN.md v5.17  
+> **연계 문서:** DESIGN.md v5.18  
 > **주요 변경:** 쿠키/429 방어(FR13~14), 재생목록 카테고리(FR15), 라이브 추출(FR16),
 > 대시보드 추출 인터페이스·진행율·쿠키상태·라이브러리(FR17~20), 개발 거버넌스(NFR10)  
 > **v4.1 (FR17~20 백엔드 구현 확정 반영):** 조건 적용 순서·ⓐ"최신" 정의·ⓓ↔FR19.1 우선순위 비고(FR17.4),
@@ -39,6 +39,7 @@
 > **v5.15:** 채널 목록 표 전환 · 열 정렬 · 목록 스크롤(FR41) — 채널 338개(미분류 240) 실측에서 라이브러리 채널 카드 영역이 100vh·overflow hidden 레이아웃 밖으로 넘쳐 **폴더 섹션·필터 줄·영상 목록이 잘려 도달 불가**였다(2026-11-22 사용자 보고 — 방금 추출한 채널을 라이브러리에서 찾지 못함). 목록 컨테이너에 자체 스크롤을 주고(FR41.1), 라이브러리·추출 탭 채널 목록을 카드에서 **표 행**으로 바꾼다(FR41.2 — 열은 기존 카드 정보 그대로 + **최근 추출일** 열 신설). 머리글 클릭 **열 정렬**(FR41.3, 빈 값은 끝·탭별 세션 유지·기본은 등록 순). 폴더 섹션·접기·전체 보기(FR25.4·25.9)는 **유지**하고 섹션마다 표를 둔다(DQ-74). 백엔드 무변경(`GET /channels/stats`가 `last_extracted`를 이미 준다). 검증 V-D25  
 > **v5.16 (버그 수정):** 자동 자막 **원어 트랙(`-orig`) 우선**(FR13.8·FR1.2 비고·DQ-75) — yt-dlp(#15156 이후)가 `automatic_captions["ko"]`에 **번역 트랙**(`tlang=ko`)을, 원본은 `ko-orig`에 두는데 `_pick_subtitle`이 `ko`를 그대로 집어 **한국어 영상인데도 매 요청이 429**였다(2026-12-06~12 매일, 12-09 회로차단·15채널 건너뜀). YouTube는 번역 트랙 요청에만 즉시 429를 낸다(yt-dlp#13831) — 실측 2026-12-12: 같은 쿠키·IP로 `ko`=429·`ko-orig`=200(WEBVTT 102KB), 쿠키 제거·yt-dlp 2026.12.06 재빌드·3일 냉각은 모두 무효. 선택 순서를 수동(lang→en) → `<lang>-orig`(ko→en) → **어느 `*-orig`든** → 번역(최후 호환)으로 고정. 백엔드 1함수·백필 없음. 검증 V-U41·V-D26  
 > **v5.17 (FR42 — 턴보 전사 · 자막 비교 병합 + FR30.7 결함 수정):** `./yt.sh transcribe --engine turbo`가 **컨테이너 prepare(오디오→16kHz WAV·매니페스트) → 호스트 `host_turbo.py`(whisper.cpp `whisper-cli`, Metal GPU, large-v3-turbo) → 컨테이너 ingest** 3단 CLI 파이프로 돈다(DQ-76). 무자막 영상은 1차 자막으로 저장(FR30 경로 재사용), 자막 있는 영상은 **비교 병합**: 골격은 지금 보는 자막(교정본 우선·큐·타임스탬프 불변, DQ-77) · **시간 동기 스팬** 비교(DQ-78) · 규칙 선별 → 선별된 스팬만 LLM 판정 · **숫자 충돌은 결정적 양쪽 표기**(DQ-79) · 검증·회로차단 · 산출은 채널 안 `merge/` 하나. 병합본은 **열람 전용**(`/subtitle?variant=merge`·라이브러리 3상태 토글, 인덱스·`get_full` 무변경, DQ-80) · stale은 폴백 대신 배지(DQ-81). 동반 결함 수정 FR30.7 — faster-whisper 1.2.1이 PyAV 19에서 즉시 실패(`metadata_errors`) → `av<16` 핀(DQ-82). 검증 V-U42~44·V-D27.
+> **v5.18 (FR42.17 — 빈약 자동 자막은 전사를 1차 자막으로):** 자동 자막의 글자 밀도(공백 제외 글자 수 ÷ 영상 길이 분)가 **30 미만**이면 무자막과 같이 턴보 전사가 `srt/`·`txt/`의 1차 자막이 된다(`sub_type="whisper"`). 원본 자동 자막은 채널 안 `auto_orig/`에 보존. 판정은 전사 대상 선정(`select_targets`) 한 곳 · 언어는 보지 않는다(DQ-83). 계기: 89분 한국어 라이브의 자동 자막이 영어 오인식 13큐(분당 2.1자)였고 병합 경로는 그 빈약 골격을 그대로 지켰다. 검증 V-U45.  
 
 > **범위:** 채널 관리 → 자막 추출 → 메타데이터 수집 → 품질 검토 → 지식층 인덱싱 → 질의·대시보드
 
@@ -867,11 +868,12 @@ RSS 감지(FR29) → 그룹 추출 워커(FR24·FR34의 `_run_grouped`) → 진�
 | FR42.9 | **LLM 판정** — `ANTHROPIC_API_KEY`가 있을 때만(없으면 경고 1회 + 규칙만), `--no-llm`으로 끈다. 후보 스팬 20개 단위로 앞뒤 문맥·골격 큐(줄 단위)·전사 텍스트를 주고 **큐 수와 같은 줄 배열**을 JSON 스키마(`output_config.format`)로 받는다. 지시: 전사를 근거로 골격의 명백한 STT 오류만 고치고 어휘·어순은 골격 유지, 내용 추가 금지, 확신 없으면 그대로. 모델 `MERGE_LLM_MODEL`(기본 `claude-sonnet-5-5`), 서버측 fallbacks 기본. `refusal`·스키마 불일치·줄 수 불일치는 그 스팬 **kept**. 영상당 LLM 스팬 상한 400(초과는 kept + `unjudged` 계수, DQ-79) | 필수 |
 | FR42.10 | **숫자 충돌은 양쪽 표기** — 스팬에서 **전사에만 있는** 숫자 토큰(전사 − 골격)이 있으면 LLM 결과와 무관하게 골격 줄을 유지하고 끝에 ` ⟦전사: <그 토큰들>⟧`을 붙인다(`both`). 양쪽에 같은 숫자(`3D`)는 나열하지 않고 전사 숫자가 골격의 부분집합이면 표기하지 않는다(정밀도 우선 — 카나리아 실측 후 정정). 결정적이라 LLM이 숫자를 바꿔 쓸 수 없다(DQ-79) | 필수 |
 | FR42.11 | **검증·회로차단(결정적)** — ⓐ 큐 수·타임스탬프 골격 동일 ⓑ 줄 길이 [0.5×, 2×+10] ⓒ 결과 숫자 ⊆ 골격 숫자 ∪ 전사 숫자 ⓓ URL·타임코드 불변 — 위반 큐 원복(`reverted`). 파일 단위: 전사 커버리지(세그먼트 시간 합 / 골격 시간 합) < 0.4 또는 reverted 비율 > 30%면 **병합 거부**(`merge/` 미기록, 상태에 `rejected` 사유) | 필수 |
-| FR42.12 | **범위 밖(하지 않는 것)** — ⓐ 인덱싱·`get_full`(질의·요약 입력) 무변경 — 병합본은 **열람 전용**(DQ-80) ⓑ 대시보드에서 전사 실행 없음(FR30.5 유지) ⓒ `manual` 기본 제외 ⓓ 사전(FR40) 변경 없음 ⓔ 호스트 상주 서비스 없음 ⓕ `doctor` 검사 추가 없음(빈 값이 정상) ⓖ 백필 없음 ⓗ 원본·교정본 불변 | 명시 |
+| FR42.12 | **범위 밖(하지 않는 것)** — ⓐ 인덱싱·`get_full`(질의·요약 입력) 무변경 — 병합본은 **열람 전용**(DQ-80) ⓑ 대시보드에서 전사 실행 없음(FR30.5 유지) ⓒ `manual` 기본 제외 ⓓ 사전(FR40) 변경 없음 ⓔ 호스트 상주 서비스 없음 ⓕ `doctor` 검사 추가 없음(빈 값이 정상) ⓖ 백필 없음 ⓗ 원본·교정본 불변(**유일한 예외 = FR42.17 빈약 자동 자막 교체** — 그때도 원본은 `auto_orig/`에 남는다) | 명시 |
 | FR42.13 | **산출물·상태** — `merge/srt/<b>.srt` · `merge/txt/<b>.txt`(`srt_to_txt`) · `merge/changes/<b>.json`(스팬별 yt·turbo·result·decision) · `merge/turbo/<b>.srt`(원 전사, 감사용) · `merge/state.json`{basename: engine·model·base_variant·base_sha·turbo_sha·spans·kept·rule·llm·both·reverted·unjudged·llm_model·created_at}. 생성은 **쓸 때만**(`config.channel_subdirs` 무확장 — FR40 선례). **stale**(골격 sha 변경)이어도 열람은 되고 배지만 stale(DQ-81) | 필수 |
 | FR42.14 | **소비** — `GET /videos`에 `merged`·`merge_changes`·`merge_stale`; `GET /subtitle?variant=merge`(없으면 기존 `fix` 규칙으로 폴백, 응답 `variant`는 실제 값); 라이브러리 상세 토글 **교정본 → 원본 → 병합본** 순환(병합본 있을 때만 3상태), 배지 `🔀 병합 N건`; `/export/markdown?variant=merge`(공용 `_txt_source`) | 필수 |
 | FR42.15 | **삭제 정합** — `POST /videos/delete`가 `merger.forget_video`로 `merge/` 5종을 함께 지운다(고아 병합본 방지, FR40.17 선례). 이름 변경은 파일명 유지라 무영향, 채널 삭제·이동은 디렉터리 단위라 무영향 | 필수 |
 | FR42.16 | **운용 제약** — 네트워크는 prepare 단만(429·쿠키 FR13~14 그대로). `output/.turbo/`는 점 접두라 채널명과 충돌 불가(DQ-33ⓓ)이고 `doctor` 채널 판정(state.json/srt/meta) 밖이다. 터보 전사 1편 수 분 + LLM 호출 비용(영상당 수십 센트 수준)은 CLI 로그에 요약한다 | 필수 |
+| FR42.17 | **빈약 자동 자막 → 1차 자막 교체(v5.18)** — ⓐ **판정**: state `sub_type=auto`이고 `공백 제외 글자 수(원본 srt/ 큐 본문) ÷ meta.duration(분) < SPARSE_AUTO_CPM`(`config`, 기본 **30**)이면 빈약 자동 자막. `manual`·`whisper`는 대상이 아니고, meta·`duration`·원본 srt 중 하나라도 없으면 판정 불가 = 기존 동작(병합). **언어 불일치는 기준이 아니다** — 채널 `lang`은 거의 전부 `ko`인데 정상 영어 영상이 수백 편이다. 실측(2026-12-28, 자동 3,457편): 분당 0자 31편(0바이트) · 10 미만 3 · 10~30 2 · **30~60 0** · 60~120 15 · 120 이상 3,406(중앙값 398) ⓑ **선정**: `select_targets`가 빈약 자동 자막을 `mode=primary`로 낸다(목록 순회·`--video` 둘 다, **기존 basename 유지**). FR42.2의 최신순·`--limit`은 그대로. `--engine faster`(FR30 CPU 경로)의 대상은 바꾸지 않는다(무자막만) ⓒ **교체**: ingest가 `_save_primary`로 `srt/`·`txt/`를 전사로 쓰기 **직전에** 원본 2파일을 `<채널>/auto_orig/srt|txt/<basename>`로 복사한다(같은 영상을 다시 교체하면 덮어쓴다 — 가장 최근 원본). meta는 `sub_type="whisper"`가 되고 `playlists`·`content_type`·`origin`은 기존 값을 잇는다. state `sub_type="whisper"`, extract_log 상태 `ok:replaced_auto` ⓓ **병합본 정리**: 빈약 골격으로 만든 `merge/` 산출물은 `merger.forget_video`로 함께 지운다. 교정본 `fix/`는 원본 해시가 달라져 stale → 원본 폴백(FR40.15 그대로) ⓔ **삭제 정합**: `POST /videos/delete`가 `auto_orig/` 2파일도 지운다 ⓕ **범위 밖**: 자동 실행 없음(전사는 CLI에서 사람이 돌릴 때만 — FR37.19ⓒ) · 백필 없음(기존 해당 영상은 해당 채널에 `transcribe --engine turbo`를 돌릴 때 대상이 된다) · 재추출이 `updated`로 자동 자막을 다시 받으면 `auto`로 돌아가며 다음 전사에서 다시 판정된다 · 말이 거의 없는 영상(음악 등)은 구분하지 않는다(DQ-83) | 필수 |
 
 ---
 
@@ -1037,6 +1039,7 @@ RSS 감지(FR29) → 그룹 추출 워커(FR24·FR34의 `_run_grouped`) → 진�
 | FR42.14 | `kl_query.py`(`list_videos` `merged`·`merge_changes`·`merge_stale`) · `dashboard/server.py`(`_txt_source(variant="merge")` · `/subtitle` · `/export/markdown`) · `dashboard/index.html`(`showSubtitle` 3상태 토글 · `fmtMerge` 배지) | API 필드 · UI |
 | FR42.15 | `dashboard/server.py`(`delete_video` → `merger.forget_video`) | (정리) |
 | FR42.12·42.16 | (구현 없음 — 범위·제약 명시) | — |
+| FR42.17 | `transcriber.py`(`caption_cpm` · `is_sparse_auto` · `select_targets` · `_keep_auto_orig` · `_save_primary` · `auto_orig_dirs`/`forget_auto_orig`) · `config.py`(`SPARSE_AUTO_CPM`) · `dashboard/server.py`(`delete_video`) | `auto_orig/srt`·`auto_orig/txt` · srt/txt/meta/state (`sub_type=whisper`) |
 | FR30.7 | `requirements.txt`(`av<16`) | (의존성 핀) |
 
 ---
@@ -1095,7 +1098,7 @@ RSS 감지(FR29) → 그룹 추출 워커(FR24·FR34의 `_run_grouped`) → 진�
 
 ### 7.5 합격 판정 기준
 
-- **단위 검증:** DESIGN §9.1a의 V-U1~V-U44 전부 통과 (V-U3 제외 — 테스트 미구현). 기준선 `./yt.sh test` = **281 passed / 2 skipped** (2026-12-12 실측, v5.16 FR13.8 자동 자막 원어 트랙 우선 V-U41 5건 추가 — 2026-10-31 268에서 +5 — DESIGN §9.1a와 동일 값)
+- **단위 검증:** DESIGN §9.1a의 V-U1~V-U45 전부 통과 (V-U3 제외 — 테스트 미구현). 기준선 `./yt.sh test` = **283 passed / 2 skipped** (2026-12-28 실측, v5.18 FR42.17 빈약 자동 자막 V-U45 2건 추가 — 이전 이력: 2026-12-12 실측, v5.16 FR13.8 자동 자막 원어 트랙 우선 V-U41 5건 추가 — 2026-10-31 268에서 +5 — DESIGN §9.1a와 동일 값)
 > **v5.11 — 이 값은 5곳에 중복된다**(본 절 · DESIGN §9.1a · `.claude/agents/qa-verifier.md` · `.claude/skills/pipeline-verify/SKILL.md` · `CLAUDE.md` 이력 최신 행). 한 세션에 4번 어긋났으므로(124 → 140 vs 163 → 180 → 185) 이제 **`audit.pytest-baseline`(FR38.11)이 5곳의 일치를 기계 판정**한다. 기준선을 바꿀 때는 5곳을 같은 커밋에서 고치고 `./yt.sh audit`가 0을 내는지 확인한다. FR38 구현(V-U35·V-U36 추가)은 이 값을 올릴 것이며, **선점된 번호에 테스트가 붙는 커밋에서** 5곳을 함께 갱신한다
 - **통합 검증:** V-I1~V-I8 전부 통과 (100%)
 - **검색 품질:** V-Q1~V-Q3 수동 확인, 주관적 만족도 기준

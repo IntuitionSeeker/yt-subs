@@ -3,7 +3,11 @@
 `--engine faster`(기본)는 컨테이너 안 faster-whisper CPU 경로(FR30)다. `--engine turbo`는
 컨테이너가 오디오를 준비하고(prepare) 호스트 `whisper-cli`(Metal)가 전사한 뒤 컨테이너가
 결과를 받아 저장·병합한다(ingest) — DQ-76. 두 경로의 **저장은 `_save_primary` 하나**다.
+
+빈약 자동 자막(FR42.17, DQ-83): 자동 자막의 글자 밀도가 `config.SPARSE_AUTO_CPM` 미만이면
+무자막과 같이 **1차 자막(primary)** 대상이다 — 원본 자동 자막은 `auto_orig/`에 보존한다.
 """
+import re
 import json
 import time
 import shutil
@@ -152,6 +156,18 @@ class Transcriber:
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
 
+    def _keep_auto_orig(self, basename: str) -> int:
+        """교체 직전의 원본 자동 자막을 `auto_orig/`로 복사(FR42.17ⓒ) — 덮어쓴다(가장 최근 원본)."""
+        od = auto_orig_dirs(self.channel)
+        n = 0
+        for kind in ("srt", "txt"):
+            src = self.ext.dirs[kind] / f"{basename}.{kind}"
+            if src.exists():
+                od[kind].mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src, od[kind] / f"{basename}.{kind}")
+                n += 1
+        return n
+
     def _save_primary(self, vid: str, info: dict, srt: str, basename: str = None,
                       engine: str = "whisper") -> str:
         """전사 SRT를 **1차 자막**으로 저장 — FR30(faster)·FR42 primary(turbo) 공용 경로.
@@ -166,15 +182,31 @@ class Transcriber:
         upload_date = info.get("upload_date", "00000000")
         basename = basename or su.make_basename(upload_date, title)
         txt = su.srt_to_txt(srt)
+        # 빈약 자동 자막 교체(FR42.17): state가 `auto`인 영상이 여기 오는 경로는 그것뿐이다.
+        # 원본을 먼저 `auto_orig/`에 남기고, `save()`가 기본값으로 덮는 재생목록·콘텐츠
+        # 유형은 기존 meta에서 이어받는다(무자막 영상은 기존 meta가 없어 기본값 그대로).
+        replaced = (self.ext.state.state.get(vid) or {}).get("sub_type") == "auto"
+        keep = {}
+        if replaced:
+            self._keep_auto_orig(basename)
+            prev = self.ext.meta._read_prev(self.ext.dirs["meta"] / f"{basename}.json")
+            if prev.get("playlists"):
+                keep["playlists"] = prev["playlists"]
+            if prev.get("content_type"):
+                keep["content_type"] = prev["content_type"]
         (self.ext.dirs["srt"] / f"{basename}.srt").write_text(srt, encoding="utf-8")
         (self.ext.dirs["txt"] / f"{basename}.txt").write_text(txt, encoding="utf-8")
         meta = self.ext.meta.save(info, basename, "whisper",
-                                  origin_entry={"kind": "transcribe"})
+                                  origin_entry={"kind": "transcribe"}, **keep)
         meta["basename"] = basename
         self.ext.state.mark_done(vid, meta)
+        if replaced:
+            # 빈약 자막을 골격으로 만든 병합본은 의미가 없다 — 함께 지운다(고아 방지)
+            import merger
+            merger.forget_video(self.channel, basename)
         self.ext._log_row([vid, upload_date, title, f"transcribe:{engine}", "whisper",
-                           "ok", basename])
-        log.info(f"  ✅ 전사 완료({engine}): {basename}")
+                           "ok:replaced_auto" if replaced else "ok", basename])
+        log.info(f"  ✅ 전사 완료({engine}{' · 빈약 자동 자막 교체' if replaced else ''}): {basename}")
         return basename
 
     def run(self, limit: int = None, on_progress=None) -> dict:
@@ -212,6 +244,60 @@ MERGE_SUB_TYPES = ("auto", "whisper")   # 병합 대상 자막 유형 — `manua
 DEFAULT_LIMIT = 10
 
 
+AUTO_ORIG_DIRNAME = "auto_orig"    # 교체된 원본 자동 자막 보존처 — `channel_subdirs` 무확장(FR40·42 선례)
+
+
+def auto_orig_dirs(channel: str) -> dict:
+    base = config.channel_dir(channel) / AUTO_ORIG_DIRNAME
+    return {"base": base, "srt": base / "srt", "txt": base / "txt"}
+
+
+def forget_auto_orig(channel: str, basename: str) -> int:
+    """영상 삭제 경로용(FR42.17ⓔ) — `auto_orig/` 2파일."""
+    od = auto_orig_dirs(channel)
+    n = 0
+    for kind in ("srt", "txt"):
+        p = od[kind] / f"{basename}.{kind}"
+        if p.exists():
+            p.unlink()
+            n += 1
+    return n
+
+
+def caption_cpm(srt_text: str, duration_sec):
+    """자막 글자 밀도 = 공백 제외 글자 수 ÷ 영상 길이(분). 길이를 모르면 `None`(판정 불가)."""
+    try:
+        dur = float(duration_sec)
+    except (TypeError, ValueError):
+        return None
+    if dur <= 0:
+        return None
+    chars = sum(len(re.sub(r"\s+", "", text)) for _, _, text in su.parse_srt(srt_text or ""))
+    return chars / (dur / 60.0)
+
+
+def is_sparse_auto(channel: str, st: dict) -> bool:
+    """빈약 자동 자막 판정(FR42.17ⓐ, DQ-83) — `sub_type=auto`이고 밀도 < `SPARSE_AUTO_CPM`.
+
+    언어 오인식(한국어 영상에 영어 몇 줄)·0바이트 자막을 잡는다. **언어는 보지 않는다** —
+    채널 `lang`은 거의 전부 `ko`인데 정상 영어 영상이 수백 편이라 언어 불일치는 신호가 못 된다.
+    meta·`duration`·원본 srt 중 하나라도 없으면 `False`(판정 불가 = 기존 동작).
+    """
+    st = st or {}
+    basename = st.get("basename")
+    if st.get("sub_type") != "auto" or not basename:
+        return False
+    dirs = config.channel_subdirs(channel)
+    srt_path = dirs["srt"] / f"{basename}.srt"
+    try:
+        meta = json.loads((dirs["meta"] / f"{basename}.json").read_text(encoding="utf-8"))
+        srt_text = srt_path.read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return False
+    cpm = caption_cpm(srt_text, (meta or {}).get("duration") if isinstance(meta, dict) else None)
+    return cpm is not None and cpm < config.SPARSE_AUTO_CPM
+
+
 def turbo_root() -> Path:
     return config.OUTPUT_BASE / TURBO_DIRNAME
 
@@ -231,6 +317,7 @@ def select_targets(channel_cfg: dict, limit: int = DEFAULT_LIMIT, videos=None) -
     """대상 선정(FR42.2) — `[{vid, basename|None, mode}]`.
 
     ⓐ state `sub_type=none` → `primary`(무자막: 전사가 1차 자막이 된다)
+    ⓐ′ `sub_type=auto`인데 **빈약 자동 자막**(`is_sparse_auto`) → `primary`(FR42.17) — basename 유지
     ⓑ meta/state `sub_type ∈ MERGE_SUB_TYPES` 중 신선한 병합본(또는 거부 기록)이 없는 것 → `merge`
     최신순(`upload_date`·`extracted_at`), `limit` 적용. `manual`은 제외하되 `videos`(명시)면 포함.
     """
@@ -245,7 +332,8 @@ def select_targets(channel_cfg: dict, limit: int = DEFAULT_LIMIT, videos=None) -
             if not st:
                 log.warning(f"  ⚠️ {vid}: state에 없는 영상 — 건너뜀(먼저 추출하세요)")
                 continue
-            mode = "primary" if st.get("sub_type") == "none" else "merge"
+            mode = ("primary" if st.get("sub_type") == "none" or is_sparse_auto(name, st)
+                    else "merge")
             out.append({"vid": vid, "basename": st.get("basename") or None, "mode": mode})
         return out
     rows = sorted(state.items(),
@@ -257,9 +345,12 @@ def select_targets(channel_cfg: dict, limit: int = DEFAULT_LIMIT, videos=None) -
         if sub == "none":
             out.append({"vid": vid, "basename": None, "mode": "primary"})
         elif sub in MERGE_SUB_TYPES and st.get("basename"):
-            if merger.has_fresh_merge(name, st["basename"], state=mstate):
-                continue
-            out.append({"vid": vid, "basename": st["basename"], "mode": "merge"})
+            if is_sparse_auto(name, st):
+                out.append({"vid": vid, "basename": st["basename"], "mode": "primary"})
+            elif merger.has_fresh_merge(name, st["basename"], state=mstate):
+                pass
+            else:
+                out.append({"vid": vid, "basename": st["basename"], "mode": "merge"})
         if limit and len(out) >= limit:
             break
     return out
@@ -362,7 +453,9 @@ def ingest_run(reg, run_id: str, use_llm: bool = True, keep_run: bool = False) -
             t, rules = cache[name]
             if it["mode"] == "primary":
                 info = json.loads((run_dir / it["info"]).read_text(encoding="utf-8"))
-                t._save_primary(vid, info, turbo_srt, engine="turbo")
+                # 빈약 자동 자막 교체는 기존 basename을 지킨다(무자막은 None → 제목에서 생성)
+                t._save_primary(vid, info, turbo_srt, basename=it.get("basename") or None,
+                                engine="turbo")
                 stats["primary"] += 1
             else:
                 entry = merger.merge_video(name, it["basename"], turbo_srt, rules=rules,

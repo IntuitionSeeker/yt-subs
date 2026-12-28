@@ -5355,3 +5355,125 @@ def test_frontend_consumes_merge_shape():
     kl = (Path(__file__).parent.parent / "kl_query.py").read_text(encoding="utf-8")
     for key in ('"merged"', '"merge_changes"', '"merge_stale"'):
         assert key in kl, f"서버 응답 키 누락: {key}"
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# V-U45 — 빈약 자동 자막 → 1차 자막 교체 (FR42.17, DQ-83)
+# ════════════════════════════════════════════════════════════════════════════
+def _sparse_channel(tmp_path, monkeypatch):
+    """채널 1개(영상 길이 60분): S=auto 빈약(영어 오인식 3큐) · E=auto 0바이트 · N=auto 정상 밀도
+    · M=manual 빈약(제외) · U=auto 빈약이지만 duration 모름(판정 불가)."""
+    import merger
+    out = _isolate(tmp_path, monkeypatch)
+    merger._invalidate_state_cache()
+    reg = ChannelRegistry()
+    reg.add("https://www.youtube.com/@빈약채널")
+    ch = out / "빈약채널"
+    for sub in ("srt", "txt", "meta"):
+        (ch / sub).mkdir(parents=True, exist_ok=True)
+    st = StateManager("빈약채널")
+    garbage = _srt([(480, 520, "[snorts] So happy"), (556, 561, "Trust me,"), (900, 910, "Okay.")])
+    dense = _srt([(i * 3, i * 3 + 3, "오늘 시장은 삼천 포인트를 넘었습니다 " * 2) for i in range(120)])
+    rows = (("VIDS0000001", "auto", "20260105", garbage, 3600),
+            ("VIDE0000001", "auto", "20260104", "", 3600),
+            ("VIDN0000001", "auto", "20260103", dense, 3600),
+            ("VIDM0000001", "manual", "20260102", garbage, 3600),
+            ("VIDU0000001", "auto", "20260101", garbage, None))
+    for vid, sub, date, srt, dur in rows:
+        b = f"{date}_{vid}"
+        (ch / "srt" / f"{b}.srt").write_text(srt, encoding="utf-8")
+        (ch / "txt" / f"{b}.txt").write_text(su.srt_to_txt(srt) if srt else "", encoding="utf-8")
+        meta = {"id": vid, "title": vid, "upload_date": date, "sub_type": sub,
+                "playlists": ["라이브 모음"], "content_type": "live",
+                "origin": [{"kind": "video", "at": "2026-12-01T00:00:00"}]}
+        if dur is not None:
+            meta["duration"] = dur
+        (ch / "meta" / f"{b}.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+        st.state[vid] = {"upload_date": date, "modified_date": None, "sub_type": sub,
+                         "extracted_at": "2026-12-01T00:00:00", "basename": b}
+    st.save()
+    return out, ch, reg, garbage
+
+
+def test_sparse_auto_density_rule(tmp_path, monkeypatch):
+    """ⓐ 밀도 = 공백 제외 글자 ÷ 분 · 길이 모르면 None ⓑ auto만·임계 미만만 빈약 · 0바이트도 빈약
+    · manual·길이 미상·정상 밀도는 아님 ⓒ 임계값은 config 한 곳."""
+    import transcriber as tr
+    out, ch, reg, garbage = _sparse_channel(tmp_path, monkeypatch)
+    assert tr.caption_cpm(_srt([(0, 2, "가 나 다"), (2, 4, "abc")]), 120) == 3.0
+    assert tr.caption_cpm("", 600) == 0.0
+    assert tr.caption_cpm(garbage, None) is None and tr.caption_cpm(garbage, 0) is None
+    state = StateManager("빈약채널").state
+    got = {vid[:4]: tr.is_sparse_auto("빈약채널", st) for vid, st in state.items()}
+    assert got == {"VIDS": True, "VIDE": True, "VIDN": False, "VIDM": False, "VIDU": False}
+    assert not tr.is_sparse_auto("빈약채널", {"sub_type": "auto", "basename": "없는파일"})
+    assert not tr.is_sparse_auto("빈약채널", None)
+    monkeypatch.setattr(config, "SPARSE_AUTO_CPM", 10_000)       # 임계값을 올리면 정상 밀도도 걸린다
+    assert tr.is_sparse_auto("빈약채널", state["VIDN0000001"])
+    assert not tr.is_sparse_auto("빈약채널", state["VIDM0000001"]), "manual은 임계값과 무관하게 제외"
+
+
+def test_sparse_auto_becomes_primary(tmp_path, monkeypatch):
+    """ⓓ 선정: 빈약 auto → primary(basename 유지) · --video도 동일 ⓔ ingest: 원본은 auto_orig/로 보존,
+    srt/·txt/는 전사로 교체, meta `whisper`(재생목록·유형·출처 보존), 낡은 병합본 정리, 로그 표식
+    ⓕ 교체 후에는 더 이상 빈약이 아니다 ⓖ 삭제 경로가 auto_orig/를 정리한다."""
+    import transcriber as tr, merger
+    out, ch, reg, garbage = _sparse_channel(tmp_path, monkeypatch)
+    _test_rules(monkeypatch)
+    monkeypatch.setattr(tr.time, "sleep", lambda s: None)
+    cfg = reg.get("빈약채널")
+    got = tr.select_targets(cfg)
+    assert [(t["vid"][:4], t["mode"]) for t in got] == [
+        ("VIDS", "primary"), ("VIDE", "primary"), ("VIDN", "merge"), ("VIDU", "merge")]
+    assert got[0]["basename"] == "20260105_VIDS0000001", "교체는 기존 basename을 지킨다"
+    assert tr.select_targets(cfg, videos=["VIDS0000001", "VIDN0000001"]) == [
+        {"vid": "VIDS0000001", "basename": "20260105_VIDS0000001", "mode": "primary"},
+        {"vid": "VIDN0000001", "basename": "20260103_VIDN0000001", "mode": "merge"}]
+
+    b = "20260105_VIDS0000001"
+    md = merger.merge_dirs("빈약채널")                            # 빈약 골격으로 만든 낡은 병합본
+    for key, ext in (("srt", "srt"), ("txt", "txt"), ("changes", "json"), ("turbo", "srt")):
+        md[key].mkdir(parents=True, exist_ok=True)
+        (md[key] / f"{b}.{ext}").write_text("{}" if ext == "json" else garbage, encoding="utf-8")
+    merger._write_state(md["state"], {b: {"engine": "turbo", "base_sha": merger.sha256_text(garbage)}})
+    merger._invalidate_state_cache()
+
+    def fake_dl(self, vid, tmpdir):
+        p = Path(tmpdir) / f"{vid}.m4a"; p.write_bytes(b"audio")
+        return p, dict(_ORIGIN_INFO, id=vid, title="제목이 바뀌어도 파일명은 그대로", upload_date="20260105",
+                       duration=3600)
+    monkeypatch.setattr(tr.Transcriber, "_download_audio", fake_dl)
+    monkeypatch.setattr(tr, "_to_wav16k", lambda src, dst: dst.write_bytes(b"RIFF"))
+    tr.prepare_run(reg, ["빈약채널"], videos=["VIDS0000001"], run_id="20261228-000000")
+    run_dir = tr.turbo_root() / "20261228-000000"
+    man = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert [(it["mode"], it["basename"]) for it in man["items"]] == [("primary", b)]
+    full = _srt([(i * 3, i * 3 + 3, "네 안녕하세요 오늘 라이브 시작하겠습니다 " * 2) for i in range(200)])
+    (run_dir / "VIDS0000001.srt").write_text(full, encoding="utf-8")
+    stats = tr.ingest_run(reg, "20261228-000000", use_llm=False)
+    assert stats["primary"] == 1 and stats["error"] == 0
+
+    od = tr.auto_orig_dirs("빈약채널")
+    assert (od["srt"] / f"{b}.srt").read_text(encoding="utf-8") == garbage, "원본 자동 자막 보존"
+    assert (od["txt"] / f"{b}.txt").exists()
+    assert (ch / "srt" / f"{b}.srt").read_text(encoding="utf-8") == full
+    assert "라이브 시작" in (ch / "txt" / f"{b}.txt").read_text(encoding="utf-8")
+    assert not list((ch / "srt").glob("*파일명은*")), "새 제목으로 파일을 하나 더 만들지 않는다"
+    meta = json.loads((ch / "meta" / f"{b}.json").read_text(encoding="utf-8"))
+    assert meta["sub_type"] == "whisper"
+    assert meta["playlists"] == ["라이브 모음"] and meta["content_type"] == "live"
+    assert meta["origin"][0]["kind"] == "video", "최초 출처는 그대로"
+    st = StateManager("빈약채널").state["VIDS0000001"]
+    assert st["sub_type"] == "whisper" and st["basename"] == b
+    assert not any((md[k] / f"{b}.{e}").exists()
+                   for k, e in (("srt", "srt"), ("txt", "txt"), ("changes", "json"), ("turbo", "srt")))
+    merger._invalidate_state_cache()
+    assert b not in merger.load_state("빈약채널")
+    assert "ok:replaced_auto" in (ch / "extract_log.csv").read_text(encoding="utf-8-sig")
+    assert not tr.is_sparse_auto("빈약채널", st)
+    others = ("20260104_VIDE0000001", "20260103_VIDN0000001")
+    assert not any((od["srt"] / f"{o}.srt").exists() for o in others), "대상 영상만 건드린다"
+
+    assert tr.forget_auto_orig("빈약채널", b) == 2 and tr.forget_auto_orig("빈약채널", b) == 0
+    server_src = (Path(__file__).parent.parent / "dashboard" / "server.py").read_text(encoding="utf-8")
+    assert "transcriber.forget_auto_orig(req.channel, req.basename)" in server_src

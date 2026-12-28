@@ -509,6 +509,9 @@ def delete_video(req: VideoDeleteRequest):
     # 턴보 병합 산출물도 함께 (FR42.15) — 고아 병합본 방지
     import merger
     merger.forget_video(req.channel, req.basename)
+    # 빈약 자동 자막 교체 시 보존한 원본도 함께 (FR42.17ⓔ)
+    import transcriber
+    transcriber.forget_auto_orig(req.channel, req.basename)
 
     state = StateManager(req.channel)
     state.remove(video_id)

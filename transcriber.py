@@ -4,11 +4,15 @@
 컨테이너가 오디오를 준비하고(prepare) 호스트 `whisper-cli`(Metal)가 전사한 뒤 컨테이너가
 결과를 받아 저장·병합한다(ingest) — DQ-76. 두 경로의 **저장은 `_save_primary` 하나**다.
 
+안전장치(FR42.18, DQ-84): 원본이 표식(`[음악]` 등) 위주면 대상에서 빼고, 전사 결과가 같은 문장의
+반복이면 저장하지 않고 원본을 지킨다 — 거부 기록은 `auto_orig/state.json`.
 빈약 자동 자막(FR42.17, DQ-83): 자동 자막의 글자 밀도가 `config.SPARSE_AUTO_CPM` 미만이면
 무자막과 같이 **1차 자막(primary)** 대상이다 — 원본 자동 자막은 `auto_orig/`에 보존한다.
 """
 import re
+import html
 import json
+import hashlib
 import time
 import shutil
 import logging
@@ -188,6 +192,20 @@ class Transcriber:
         replaced = (self.ext.state.state.get(vid) or {}).get("sub_type") == "auto"
         keep = {}
         if replaced:
+            # 반복 환각 관문(FR42.18ⓑ) — **아무것도 쓰기 전에** 판정한다. 걸리면 원본 그대로.
+            ratio, top, n = repeat_ratio(srt)
+            if ratio is not None and ratio > config.TURBO_REPEAT_REJECT_RATIO:
+                src_path = self.ext.dirs["srt"] / f"{basename}.srt"
+                src = src_path.read_text(encoding="utf-8") if src_path.exists() else ""
+                record_reject(self.channel, basename, {
+                    "rejected": "repeat", "vid": vid, "engine": engine,
+                    "ratio": round(ratio, 4), "cues": n, "top": top[:80],
+                    "threshold": config.TURBO_REPEAT_REJECT_RATIO,
+                    "src_sha256": _sha256(src),
+                    "at": datetime.now().isoformat(timespec="seconds")})
+                self.ext._log_row([vid, upload_date, title, f"transcribe:{engine}", "auto",
+                                   "rejected:repeat", basename])
+                raise TurboRejected(f"전사 결과가 같은 문장의 반복({ratio:.0%} · {n}큐) — 원본 유지")
             self._keep_auto_orig(basename)
             prev = self.ext.meta._read_prev(self.ext.dirs["meta"] / f"{basename}.json")
             if prev.get("playlists"):
@@ -245,15 +263,115 @@ DEFAULT_LIMIT = 10
 
 
 AUTO_ORIG_DIRNAME = "auto_orig"    # 교체된 원본 자동 자막 보존처 — `channel_subdirs` 무확장(FR40·42 선례)
+REJECT_REASONS = ("repeat", "manual")   # 거부 기록 사유(FR42.18ⓒ) — 반복 환각 관문 / 사람이 적은 제외
+
+
+class TurboRejected(Exception):
+    """교체 전사가 관문에 걸려 저장하지 않았다(FR42.18ⓑ) — 오류가 아니라 정상 판정이다."""
 
 
 def auto_orig_dirs(channel: str) -> dict:
     base = config.channel_dir(channel) / AUTO_ORIG_DIRNAME
-    return {"base": base, "srt": base / "srt", "txt": base / "txt"}
+    return {"base": base, "srt": base / "srt", "txt": base / "txt", "state": base / "state.json"}
+
+
+def _sha256(text: str) -> str:
+    return hashlib.sha256((text or "").encode("utf-8")).hexdigest()
+
+
+_MARKER_RE = re.compile(r"\[[^\[\]]{1,20}\]|[♪♫]+")   # YouTube 자동 자막의 비언어 표식 — `[음악]`·`[Music]`·♪
+
+
+def marker_ratio(srt_text: str):
+    """원본 자막에서 표식 글자가 차지하는 비율(공백·화자 마커 `>>` 제외). 내용이 없으면 `None`."""
+    total = marked = 0
+    for _, _, text in su.parse_srt(srt_text or ""):
+        body = re.sub(r"\s+|>>", "", html.unescape(text or ""))
+        total += len(body)
+        marked += sum(len(m) for m in _MARKER_RE.findall(body))
+    return (marked / total) if total else None
+
+
+def repeat_ratio(srt_text: str):
+    """전사 결과의 최빈 큐 문장 비율 — `(비율|None, 최빈 문장, 큐 수)`.
+
+    큐 본문은 공백만 정리해 **그대로** 비교한다(어미·조사 변형까지 묶으면 정상 후렴을 버린다).
+    내용 있는 큐가 `TURBO_REPEAT_MIN_CUES` 미만이면 비율은 `None`(판정 불가 = 통과)."""
+    counts = {}
+    for _, _, text in su.parse_srt(srt_text or ""):
+        key = re.sub(r"\s+", " ", text or "").strip()
+        if key:
+            counts[key] = counts.get(key, 0) + 1
+    n = sum(counts.values())
+    if not n:
+        return None, "", 0
+    top = max(counts, key=counts.get)
+    if n < config.TURBO_REPEAT_MIN_CUES:
+        return None, top, n
+    return counts[top] / n, top, n
+
+
+def load_rejects(channel: str) -> dict:
+    """`auto_orig/state.json` — `{basename: {rejected, src_sha256, …}}`. 없거나 깨졌으면 `{}`."""
+    try:
+        data = json.loads(auto_orig_dirs(channel)["state"].read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_rejects(channel: str, data: dict):
+    path = auto_orig_dirs(channel)["state"]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
+def record_reject(channel: str, basename: str, entry: dict):
+    """거부 기록 1건(FR42.18ⓒ) — 미열거 사유는 `ValueError`(조용한 무효 기록 방지)."""
+    if (entry or {}).get("rejected") not in REJECT_REASONS:
+        raise ValueError(f"알 수 없는 거부 사유: {(entry or {}).get('rejected')!r}")
+    data = load_rejects(channel)
+    data[basename] = entry
+    _write_rejects(channel, data)
+
+
+def has_fresh_reject(channel: str, basename: str, rejects=None) -> bool:
+    """거부 기록이 **지금의 원본**에 대한 것인가 — 원본 srt 해시가 기록과 같을 때만 True.
+
+    재추출로 자막이 바뀌면 기록은 낡은 것이 되어 다시 판정 대상이 된다(지우지는 않는다)."""
+    entry = (rejects if rejects is not None else load_rejects(channel)).get(basename)
+    if not isinstance(entry, dict) or entry.get("rejected") not in REJECT_REASONS:
+        return False
+    try:
+        src = (config.channel_subdirs(channel)["srt"] / f"{basename}.srt").read_text(encoding="utf-8")
+    except OSError:
+        return False
+    return entry.get("src_sha256") == _sha256(src)
+
+
+def is_marker_dominant(channel: str, basename: str) -> bool:
+    """원본 자동 자막이 표식 위주인가(FR42.18ⓐ) — 비율 ≥ `SPARSE_MARKER_RATIO`. 읽을 수 없으면 False."""
+    try:
+        src = (config.channel_subdirs(channel)["srt"] / f"{basename}.srt").read_text(encoding="utf-8")
+    except OSError:
+        return False
+    ratio = marker_ratio(src)
+    return ratio is not None and ratio >= config.SPARSE_MARKER_RATIO
+
+
+def turbo_skip_reason(channel: str, basename: str, rejects=None):
+    """빈약 자동 자막을 **선정에서 빼는 이유**(FR42.18) — `"rejected"`·`"marker"`·`None`."""
+    if has_fresh_reject(channel, basename, rejects=rejects):
+        return "rejected"
+    if is_marker_dominant(channel, basename):
+        return "marker"
+    return None
 
 
 def forget_auto_orig(channel: str, basename: str) -> int:
-    """영상 삭제 경로용(FR42.17ⓔ) — `auto_orig/` 2파일."""
+    """영상 삭제 경로용(FR42.17ⓔ) — `auto_orig/` 2파일 + 거부 기록(FR42.18ⓒ). 반환은 지운 파일 수."""
     od = auto_orig_dirs(channel)
     n = 0
     for kind in ("srt", "txt"):
@@ -261,6 +379,9 @@ def forget_auto_orig(channel: str, basename: str) -> int:
         if p.exists():
             p.unlink()
             n += 1
+    rejects = load_rejects(channel)
+    if rejects.pop(basename, None) is not None:
+        _write_rejects(channel, rejects)
     return n
 
 
@@ -318,6 +439,8 @@ def select_targets(channel_cfg: dict, limit: int = DEFAULT_LIMIT, videos=None) -
 
     ⓐ state `sub_type=none` → `primary`(무자막: 전사가 1차 자막이 된다)
     ⓐ′ `sub_type=auto`인데 **빈약 자동 자막**(`is_sparse_auto`) → `primary`(FR42.17) — basename 유지
+       단 원본이 표식 위주이거나 신선한 거부 기록이 있으면 **대상에서 뺀다**(FR42.18 — 병합으로도 안 보낸다).
+       `videos`(명시)는 이 제외를 건너뛰지만 저장 직전 반복 환각 관문은 그대로 받는다
     ⓑ meta/state `sub_type ∈ MERGE_SUB_TYPES` 중 신선한 병합본(또는 거부 기록)이 없는 것 → `merge`
     최신순(`upload_date`·`extracted_at`), `limit` 적용. `manual`은 제외하되 `videos`(명시)면 포함.
     """
@@ -325,6 +448,7 @@ def select_targets(channel_cfg: dict, limit: int = DEFAULT_LIMIT, videos=None) -
     name = channel_cfg["name"]
     state = StateManager(name).state
     mstate = merger.load_state(name)
+    rejects = load_rejects(name)
     out = []
     if videos:
         for vid in videos:
@@ -346,6 +470,10 @@ def select_targets(channel_cfg: dict, limit: int = DEFAULT_LIMIT, videos=None) -
             out.append({"vid": vid, "basename": None, "mode": "primary"})
         elif sub in MERGE_SUB_TYPES and st.get("basename"):
             if is_sparse_auto(name, st):
+                why = turbo_skip_reason(name, st["basename"], rejects=rejects)
+                if why:
+                    log.info(f"  ⏭ {vid}: 빈약 자동 자막이지만 대상 제외({why}) — {st['basename'][:40]}")
+                    continue
                 out.append({"vid": vid, "basename": st["basename"], "mode": "primary"})
             elif merger.has_fresh_merge(name, st["basename"], state=mstate):
                 pass
@@ -454,9 +582,13 @@ def ingest_run(reg, run_id: str, use_llm: bool = True, keep_run: bool = False) -
             if it["mode"] == "primary":
                 info = json.loads((run_dir / it["info"]).read_text(encoding="utf-8"))
                 # 빈약 자동 자막 교체는 기존 basename을 지킨다(무자막은 None → 제목에서 생성)
-                t._save_primary(vid, info, turbo_srt, basename=it.get("basename") or None,
-                                engine="turbo")
-                stats["primary"] += 1
+                try:
+                    t._save_primary(vid, info, turbo_srt, basename=it.get("basename") or None,
+                                    engine="turbo")
+                    stats["primary"] += 1
+                except TurboRejected as rej:
+                    stats["rejected"] += 1
+                    log.warning(f"  ↩️ {vid}: {rej}")
             else:
                 entry = merger.merge_video(name, it["basename"], turbo_srt, rules=rules,
                                            use_llm=use_llm, model_name=model_name or "large-v3-turbo")

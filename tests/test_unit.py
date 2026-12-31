@@ -5448,7 +5448,8 @@ def test_sparse_auto_becomes_primary(tmp_path, monkeypatch):
     run_dir = tr.turbo_root() / "20261228-000000"
     man = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
     assert [(it["mode"], it["basename"]) for it in man["items"]] == [("primary", b)]
-    full = _srt([(i * 3, i * 3 + 3, "네 안녕하세요 오늘 라이브 시작하겠습니다 " * 2) for i in range(200)])
+    # 큐마다 문장이 달라야 한다 — 같은 문장 200번은 반복 환각 관문(FR42.18, V-U46)이 거부한다
+    full = _srt([(i * 3, i * 3 + 3, f"네 안녕하세요 오늘 라이브 시작하겠습니다 {i}번 종목입니다") for i in range(200)])
     (run_dir / "VIDS0000001.srt").write_text(full, encoding="utf-8")
     stats = tr.ingest_run(reg, "20261228-000000", use_llm=False)
     assert stats["primary"] == 1 and stats["error"] == 0
@@ -5477,3 +5478,105 @@ def test_sparse_auto_becomes_primary(tmp_path, monkeypatch):
     assert tr.forget_auto_orig("빈약채널", b) == 2 and tr.forget_auto_orig("빈약채널", b) == 0
     server_src = (Path(__file__).parent.parent / "dashboard" / "server.py").read_text(encoding="utf-8")
     assert "transcriber.forget_auto_orig(req.channel, req.basename)" in server_src
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# V-U46 — 빈약 자동 자막 교체 안전장치: 표식 위주 제외 · 반복 환각 거부 (FR42.18, DQ-84)
+# ════════════════════════════════════════════════════════════════════════════
+def test_sparse_marker_and_repeat_metrics(monkeypatch):
+    """ⓐ 표식 비율 = `[…]`·♪ 글자 ÷ 전체(공백·`>>` 제외, 엔티티 복원 후) · 내용 없으면 None
+    ⓑ 반복 비율 = 최빈 큐 ÷ 내용 있는 큐 · 큐가 MIN 미만이면 None(판정 불가 = 통과)
+    ⓒ 후렴·맞장구가 많은 정상 전사는 임계 아래다."""
+    import transcriber as tr
+    music = _srt([(42, 47, "[음악]\n해"), (94, 96, "[음악]\n[박수]"), (96, 112, "[음악]"),
+                  (115, 126, "그렇게\n[음악]"), (145, 146, "[박수]"), (146, 168, "&gt;&gt; [음악]")])
+    assert tr.marker_ratio(music) == pytest.approx(28 / 32)
+    speech = _srt([(480, 520, "[snorts] So happy"), (556, 561, "Trust me,"), (900, 910, "Okay.")])
+    assert tr.marker_ratio(speech) < 0.5
+    assert tr.marker_ratio(_srt([(0, 2, "(이평선) 정배열")])) == 0.0, "괄호 속 일반 문구는 표식이 아니다"
+    assert tr.marker_ratio("") is None and tr.marker_ratio(_srt([(0, 1, "&gt;&gt;")])) is None
+
+    loop = _srt([(i * 30, i * 30 + 29, " 이 시각 세계였습니다.") for i in range(7)])
+    assert tr.repeat_ratio(loop) == (1.0, "이 시각 세계였습니다.", 7)
+    ratio, top, n = tr.repeat_ratio(_srt([(0, 1, "네"), (1, 2, "네")]))
+    assert ratio is None and n == 2, "큐가 너무 적으면 판정하지 않는다"
+    assert tr.repeat_ratio("") == (None, "", 0)
+    chorus = [(i, i + 1, "감사합니다" if i % 3 == 0 else f"오늘의 {i}번째 이야기입니다") for i in range(30)]
+    ratio, top, n = tr.repeat_ratio(_srt(chorus))
+    assert top == "감사합니다" and ratio == pytest.approx(10 / 30) and ratio <= config.TURBO_REPEAT_REJECT_RATIO
+    monkeypatch.setattr(config, "TURBO_REPEAT_MIN_CUES", 2)       # 기준은 config 한 곳
+    assert tr.repeat_ratio(_srt([(0, 1, "네"), (1, 2, "네")]))[0] == 1.0
+
+
+def test_sparse_auto_guards_skip_and_reject(tmp_path, monkeypatch):
+    """ⓓ 선정: 표식 위주 원본은 primary도 merge도 아니다 · `--video` 명시는 제외를 건너뛴다
+    ⓔ ingest: 반복 환각이면 **아무것도 쓰지 않는다**(srt·txt·meta·state·auto_orig 불변) + 거부 기록 + 로그
+    ⓕ 거부 기록이 신선하면 다음 선정에서 빠지고, 원본이 바뀌면(재추출) 다시 대상이 된다
+    ⓖ 임계값을 올리면 같은 전사가 통과한다 ⓗ `manual` 사유·미열거 사유 ⓘ 삭제 경로가 기록도 지운다."""
+    import transcriber as tr
+    out, ch, reg, garbage = _sparse_channel(tmp_path, monkeypatch)
+    _test_rules(monkeypatch)
+    monkeypatch.setattr(tr.time, "sleep", lambda s: None)
+    cfg = reg.get("빈약채널")
+    music = _srt([(42, 47, "[음악]\n해"), (94, 96, "[음악]\n[박수]"), (96, 112, "[음악]")])
+    be = "20260104_VIDE0000001"
+    (ch / "srt" / f"{be}.srt").write_text(music, encoding="utf-8")   # E: 0바이트 → 표식 위주로 바꾼다
+    st = StateManager("빈약채널").state
+    assert tr.is_sparse_auto("빈약채널", st["VIDE0000001"]) and tr.is_marker_dominant("빈약채널", be)
+    assert tr.turbo_skip_reason("빈약채널", be) == "marker"
+    assert [(t["vid"][:4], t["mode"]) for t in tr.select_targets(cfg)] == [
+        ("VIDS", "primary"), ("VIDN", "merge"), ("VIDU", "merge")]
+    assert tr.select_targets(cfg, videos=["VIDE0000001"]) == [
+        {"vid": "VIDE0000001", "basename": be, "mode": "primary"}], "명시 지정은 제외를 건너뛴다"
+    monkeypatch.setattr(config, "SPARSE_MARKER_RATIO", 0.99)      # 기준을 올리면 다시 대상
+    assert "VIDE0000001" in [t["vid"] for t in tr.select_targets(cfg)]
+    monkeypatch.setattr(config, "SPARSE_MARKER_RATIO", 0.5)
+
+    b = "20260105_VIDS0000001"
+    def fake_dl(self, vid, tmpdir):
+        p = Path(tmpdir) / f"{vid}.m4a"; p.write_bytes(b"audio")
+        return p, dict(_ORIGIN_INFO, id=vid, title="새 제목", upload_date="20260105", duration=3600)
+    monkeypatch.setattr(tr.Transcriber, "_download_audio", fake_dl)
+    monkeypatch.setattr(tr, "_to_wav16k", lambda src, dst: dst.write_bytes(b"RIFF"))
+    loop = _srt([(i * 2, i * 2 + 1, " *Risoviazio*") for i in range(60)] + [(200, 201, "끝")])
+
+    def run(run_id, keep=False):
+        tr.prepare_run(reg, ["빈약채널"], videos=["VIDS0000001"], run_id=run_id)
+        (tr.turbo_root() / run_id / "VIDS0000001.srt").write_text(loop, encoding="utf-8")
+        return tr.ingest_run(reg, run_id, use_llm=False)
+
+    before = {p: p.read_bytes() for p in (ch / "srt" / f"{b}.srt", ch / "txt" / f"{b}.txt",
+                                           ch / "meta" / f"{b}.json")}
+    stats = run("20261231-000001")
+    assert stats["rejected"] == 1 and stats["primary"] == 0 and stats["error"] == 0
+    assert all(p.read_bytes() == data for p, data in before.items()), "거부되면 원본·meta를 건드리지 않는다"
+    assert StateManager("빈약채널").state["VIDS0000001"]["sub_type"] == "auto"
+    od = tr.auto_orig_dirs("빈약채널")
+    assert not (od["srt"] / f"{b}.srt").exists(), "교체하지 않았으니 보존본도 만들지 않는다"
+    rec = tr.load_rejects("빈약채널")[b]
+    assert rec["rejected"] == "repeat" and rec["vid"] == "VIDS0000001" and rec["cues"] == 61
+    assert rec["ratio"] == pytest.approx(60 / 61, abs=1e-3) and rec["top"] == "*Risoviazio*"
+    assert rec["src_sha256"] == tr._sha256(garbage) and rec["threshold"] == 0.5
+    assert "rejected:repeat" in (ch / "extract_log.csv").read_text(encoding="utf-8-sig")
+
+    assert tr.has_fresh_reject("빈약채널", b) and tr.turbo_skip_reason("빈약채널", b) == "rejected"
+    assert "VIDS0000001" not in [t["vid"] for t in tr.select_targets(cfg)], "거부된 영상은 다시 뽑히지 않는다"
+    (ch / "srt" / f"{b}.srt").write_text(garbage + "\n", encoding="utf-8")     # 재추출로 원본이 바뀜
+    assert not tr.has_fresh_reject("빈약채널", b)
+    assert ("VIDS0000001", "primary") in [(t["vid"], t["mode"]) for t in tr.select_targets(cfg)]
+
+    monkeypatch.setattr(config, "TURBO_REPEAT_REJECT_RATIO", 0.99)   # 기준을 올리면 같은 전사가 통과
+    stats = run("20261231-000002")
+    assert stats["primary"] == 1 and stats["rejected"] == 0
+    assert (ch / "srt" / f"{b}.srt").read_text(encoding="utf-8") == loop
+    assert (od["srt"] / f"{b}.srt").exists()
+
+    tr.record_reject("빈약채널", be, {"rejected": "manual", "src_sha256": tr._sha256(music), "note": "음악"})
+    assert tr.turbo_skip_reason("빈약채널", be) == "rejected"
+    with pytest.raises(ValueError):
+        tr.record_reject("빈약채널", be, {"rejected": "기분", "src_sha256": "x"})
+    od["state"].write_text("{깨진 json", encoding="utf-8")
+    assert tr.load_rejects("빈약채널") == {} and not tr.has_fresh_reject("빈약채널", be)
+    tr.record_reject("빈약채널", b, {"rejected": "repeat", "src_sha256": "x"})
+    assert tr.forget_auto_orig("빈약채널", b) == 2
+    assert b not in tr.load_rejects("빈약채널"), "삭제 경로가 거부 기록도 지운다"

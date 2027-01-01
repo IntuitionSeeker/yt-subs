@@ -5580,3 +5580,104 @@ def test_sparse_auto_guards_skip_and_reject(tmp_path, monkeypatch):
     tr.record_reject("빈약채널", b, {"rejected": "repeat", "src_sha256": "x"})
     assert tr.forget_auto_orig("빈약채널", b) == 2
     assert b not in tr.load_rejects("빈약채널"), "삭제 경로가 거부 기록도 지운다"
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# V-U47 — 무자막 영상 첫 전사의 반복 환각 거부 (FR42.19, DQ-85)
+# ════════════════════════════════════════════════════════════════════════════
+def _none_video(ch, vid="VIDX0000001", date="20260106"):
+    """빈약채널에 무자막(`sub_type=none`) 영상 1편을 얹는다 — 파일·meta 없음, state만."""
+    st = StateManager("빈약채널")
+    st.state[vid] = {"upload_date": date, "modified_date": None, "sub_type": "none",
+                     "extracted_at": "2026-12-01T00:00:00", "basename": f"{date}_옛_제목"}
+    st.save()
+    return vid
+
+
+def test_none_first_transcript_repeat_rejected_turbo(tmp_path, monkeypatch):
+    """ⓐ 무자막 첫 전사가 반복 환각이면 **아무것도 저장하지 않는다**(srt·txt·meta 없음 · state `none` 유지)
+    ⓑ 거부 기록은 영상 ID 키 + `sub_type="none"` · 로그 `rejected:repeat`(자막 유형 열 `none`)
+    ⓒ 다음 선정에서 빠지고 `--video` 명시는 낸다(관문은 그대로) ⓓ 정상 전사는 저장된다
+    ⓔ 임계를 올리면 통과 ⓕ 삭제 경로가 그 basename의 기록을 지운다."""
+    import transcriber as tr
+    out, ch, reg, garbage = _sparse_channel(tmp_path, monkeypatch)
+    _test_rules(monkeypatch)
+    monkeypatch.setattr(tr.time, "sleep", lambda s: None)
+    cfg = reg.get("빈약채널")
+    vid = _none_video(ch)
+    assert {"vid": vid, "basename": None, "mode": "primary"} in tr.select_targets(cfg)
+
+    def fake_dl(self, v, tmpdir):
+        p = Path(tmpdir) / f"{v}.m4a"; p.write_bytes(b"audio")
+        return p, dict(_ORIGIN_INFO, id=v, title="무음 라이브", upload_date="20260106", duration=1800)
+    monkeypatch.setattr(tr.Transcriber, "_download_audio", fake_dl)
+    monkeypatch.setattr(tr, "_to_wav16k", lambda src, dst: dst.write_bytes(b"RIFF"))
+    loop = _srt([(i * 30, i * 30 + 29, "시청해주셔서 감사합니다.") for i in range(40)] + [(1300, 1301, "끝")])
+    good = _srt([(i * 3, i * 3 + 3, f"오늘 {i}번째 종목을 보겠습니다") for i in range(40)])
+
+    def run(run_id, srt):
+        tr.prepare_run(reg, ["빈약채널"], videos=[vid], run_id=run_id)
+        (tr.turbo_root() / run_id / f"{vid}.srt").write_text(srt, encoding="utf-8")
+        return tr.ingest_run(reg, run_id, use_llm=False)
+
+    b = "20260106_옛_제목"                 # `--video` 명시는 state의 basename을 그대로 쓴다
+    stats = run("20270101-000001", loop)
+    assert stats["rejected"] == 1 and stats["primary"] == 0 and stats["error"] == 0
+    assert not list((ch / "srt").glob("20260106_*")) and not list((ch / "txt").glob("20260106_*"))
+    assert not list((ch / "meta").glob("20260106_*")), "거부되면 meta도 만들지 않는다"
+    assert StateManager("빈약채널").state[vid]["sub_type"] == "none", "자막 없음으로 남는다"
+    rec = tr.load_rejects("빈약채널")[vid]
+    assert rec["rejected"] == "repeat" and rec["sub_type"] == "none" and rec["basename"] == b
+    assert rec["cues"] == 41 and rec["ratio"] == pytest.approx(40 / 41, abs=1e-3) and rec["engine"] == "turbo"
+    assert "src_sha256" not in rec, "대조할 원본이 없다"
+    log_text = (ch / "extract_log.csv").read_text(encoding="utf-8-sig")
+    assert "transcribe:turbo,none,rejected:repeat" in log_text
+
+    assert tr.has_none_reject(tr.load_rejects("빈약채널"), vid)
+    assert vid not in [t["vid"] for t in tr.select_targets(cfg)], "거부된 무자막 영상은 다시 뽑히지 않는다"
+    assert tr.select_targets(cfg, videos=[vid]) == [{"vid": vid, "basename": b, "mode": "primary"}]
+    assert not tr.has_none_reject({vid: {"rejected": "repeat"}}, vid), "교체 거부 기록(표식 없음)과 섞이지 않는다"
+    assert not tr.has_none_reject({vid: {"rejected": "기분", "sub_type": "none"}}, vid)
+
+    stats = run("20270101-000002", loop)                       # 명시 지정이어도 관문은 그대로
+    assert stats["rejected"] == 1 and StateManager("빈약채널").state[vid]["sub_type"] == "none"
+    monkeypatch.setattr(config, "TURBO_REPEAT_REJECT_RATIO", 0.99)   # 기준은 config 한 곳
+    stats = run("20270101-000003", loop)
+    assert stats["primary"] == 1 and (ch / "srt" / f"{b}.srt").read_text(encoding="utf-8") == loop
+    assert StateManager("빈약채널").state[vid]["sub_type"] == "whisper"
+    monkeypatch.setattr(config, "TURBO_REPEAT_REJECT_RATIO", 0.5)
+
+    vid2 = _none_video(ch, "VIDY0000001", "20260107")          # 정상 전사는 그대로 저장
+    tr.prepare_run(reg, ["빈약채널"], videos=[vid2], run_id="20270101-000004")
+    (tr.turbo_root() / "20270101-000004" / f"{vid2}.srt").write_text(good, encoding="utf-8")
+    stats = tr.ingest_run(reg, "20270101-000004", use_llm=False)
+    assert stats["primary"] == 1 and stats["rejected"] == 0 and vid2 not in tr.load_rejects("빈약채널")
+
+    assert vid in tr.load_rejects("빈약채널")
+    tr.forget_auto_orig("빈약채널", b)
+    assert vid not in tr.load_rejects("빈약채널"), "삭제 경로가 영상 ID 키 기록도 지운다"
+
+
+def test_none_first_transcript_repeat_rejected_cpu(tmp_path, monkeypatch):
+    """FR30 CPU 경로도 같은 관문(`_save_primary` 하나) — 거부는 오류가 아니라 `rejected`로 세고,
+    거부된 영상은 `targets()`에서 빠진다."""
+    import transcriber as tr
+    out, ch, reg, garbage = _sparse_channel(tmp_path, monkeypatch)
+    monkeypatch.setattr(tr.time, "sleep", lambda s: None)
+    vid = _none_video(ch)
+    t = tr.Transcriber(reg.get("빈약채널"))
+    assert t.targets() == [vid]
+    loop = _srt([(i * 30, i * 30 + 29, "시청해주셔서 감사합니다.") for i in range(10)])
+    info = dict(_ORIGIN_INFO, id=vid, title="무음 라이브", upload_date="20260106", duration=1800)
+
+    def fake_transcribe(self, v, on_progress=None):
+        self._save_primary(v, info, loop)
+        return "ok"
+    monkeypatch.setattr(tr.Transcriber, "transcribe_video", fake_transcribe)
+    stats = t.run()
+    assert stats == {"ok": 0, "rejected": 1, "error": 0, "total": 1}
+    assert tr.load_rejects("빈약채널")[vid]["engine"] == "whisper"
+    assert "error:" not in (ch / "extract_log.csv").read_text(encoding="utf-8-sig")
+    t2 = tr.Transcriber(reg.get("빈약채널"))
+    assert t2.ext.state.state[vid]["sub_type"] == "none" and t2.targets() == []
+    assert t2.run() == {"ok": 0, "rejected": 0, "error": 0, "total": 0}

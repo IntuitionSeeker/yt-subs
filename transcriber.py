@@ -6,6 +6,7 @@
 
 안전장치(FR42.18, DQ-84): 원본이 표식(`[음악]` 등) 위주면 대상에서 빼고, 전사 결과가 같은 문장의
 반복이면 저장하지 않고 원본을 지킨다 — 거부 기록은 `auto_orig/state.json`.
+무자막 영상의 첫 전사도 같은 관문을 받는다(FR42.19, DQ-85) — 걸리면 자막 없음으로 남고 영상 ID로 기록한다.
 빈약 자동 자막(FR42.17, DQ-83): 자동 자막의 글자 밀도가 `config.SPARSE_AUTO_CPM` 미만이면
 무자막과 같이 **1차 자막(primary)** 대상이다 — 원본 자동 자막은 `auto_orig/`에 보존한다.
 """
@@ -122,9 +123,10 @@ class Transcriber:
         return self._model
 
     def targets(self) -> list:
-        """state에서 sub_type=none 영상 vid 목록 (기록 순)."""
+        """state에서 sub_type=none 영상 vid 목록 (기록 순) — 거부 기록이 있는 영상은 뺀다(FR42.19)."""
+        rejects = load_rejects(self.channel)
         return [vid for vid, st in self.ext.state.state.items()
-                if (st or {}).get("sub_type") == "none"]
+                if (st or {}).get("sub_type") == "none" and not has_none_reject(rejects, vid)]
 
     def _download_audio(self, vid: str, tmpdir: str):
         """bestaudio 다운로드 → (오디오 경로, full info). 쿠키·딜레이는 _ydl_opts 재사용."""
@@ -191,21 +193,26 @@ class Transcriber:
         # 유형은 기존 meta에서 이어받는다(무자막 영상은 기존 meta가 없어 기본값 그대로).
         replaced = (self.ext.state.state.get(vid) or {}).get("sub_type") == "auto"
         keep = {}
-        if replaced:
-            # 반복 환각 관문(FR42.18ⓑ) — **아무것도 쓰기 전에** 판정한다. 걸리면 원본 그대로.
-            ratio, top, n = repeat_ratio(srt)
-            if ratio is not None and ratio > config.TURBO_REPEAT_REJECT_RATIO:
+        # 반복 환각 관문(FR42.18ⓑ·FR42.19) — **아무것도 쓰기 전에** 판정한다. 걸리면 교체는
+        # 원본 그대로, 무자막 첫 전사는 자막 없음(`sub_type=none`) 그대로 남는다.
+        ratio, top, n = repeat_ratio(srt)
+        if ratio is not None and ratio > config.TURBO_REPEAT_REJECT_RATIO:
+            entry = {"rejected": "repeat", "vid": vid, "engine": engine,
+                     "ratio": round(ratio, 4), "cues": n, "top": top[:80],
+                     "threshold": config.TURBO_REPEAT_REJECT_RATIO,
+                     "at": datetime.now().isoformat(timespec="seconds")}
+            if replaced:
                 src_path = self.ext.dirs["srt"] / f"{basename}.srt"
                 src = src_path.read_text(encoding="utf-8") if src_path.exists() else ""
-                record_reject(self.channel, basename, {
-                    "rejected": "repeat", "vid": vid, "engine": engine,
-                    "ratio": round(ratio, 4), "cues": n, "top": top[:80],
-                    "threshold": config.TURBO_REPEAT_REJECT_RATIO,
-                    "src_sha256": _sha256(src),
-                    "at": datetime.now().isoformat(timespec="seconds")})
-                self.ext._log_row([vid, upload_date, title, f"transcribe:{engine}", "auto",
-                                   "rejected:repeat", basename])
-                raise TurboRejected(f"전사 결과가 같은 문장의 반복({ratio:.0%} · {n}큐) — 원본 유지")
+                record_reject(self.channel, basename, dict(entry, src_sha256=_sha256(src)))
+            else:
+                # 지킬 원본이 없다 — 영상 ID로 적는다(제목이 바뀌면 basename도 바뀐다)
+                record_reject(self.channel, vid, dict(entry, sub_type="none", basename=basename))
+            self.ext._log_row([vid, upload_date, title, f"transcribe:{engine}",
+                               "auto" if replaced else "none", "rejected:repeat", basename])
+            raise TurboRejected(f"전사 결과가 같은 문장의 반복({ratio:.0%} · {n}큐) — "
+                                f"{'원본 유지' if replaced else '자막 없음으로 유지'}")
+        if replaced:
             self._keep_auto_orig(basename)
             prev = self.ext.meta._read_prev(self.ext.dirs["meta"] / f"{basename}.json")
             if prev.get("playlists"):
@@ -231,7 +238,7 @@ class Transcriber:
         vids = self.targets()
         if limit:
             vids = vids[:limit]
-        stats = {"ok": 0, "error": 0, "total": len(vids)}
+        stats = {"ok": 0, "rejected": 0, "error": 0, "total": len(vids)}
         if not vids:
             log.info(f"━━━ {self.channel}: 무자막 영상 없음 ━━━")
             return stats
@@ -240,6 +247,9 @@ class Transcriber:
             try:
                 self.transcribe_video(vid, on_progress=on_progress)
                 stats["ok"] += 1
+            except TurboRejected as rej:      # 오류가 아니다 — 기록은 `_save_primary`가 남겼다
+                stats["rejected"] += 1
+                log.warning(f"  ↩️ {vid}: {rej}")
             except Exception as exc:
                 stats["error"] += 1
                 msg = str(exc)
@@ -252,7 +262,8 @@ class Transcriber:
             if i < len(vids):
                 time.sleep(5)     # 영상 간 소휴식 (오디오 다운로드 부하 분산)
         self.ext.state.save()
-        log.info(f"  ✅ 전사 {stats['ok']} · ✗ 실패 {stats['error']} / 대상 {stats['total']}")
+        log.info(f"  ✅ 전사 {stats['ok']} · ↩️ 거부 {stats['rejected']} · ✗ 실패 {stats['error']} "
+                 f"/ 대상 {stats['total']}")
         return stats
 
 
@@ -267,7 +278,7 @@ REJECT_REASONS = ("repeat", "manual")   # 거부 기록 사유(FR42.18ⓒ) — �
 
 
 class TurboRejected(Exception):
-    """교체 전사가 관문에 걸려 저장하지 않았다(FR42.18ⓑ) — 오류가 아니라 정상 판정이다."""
+    """전사가 반복 환각 관문에 걸려 저장하지 않았다(FR42.18ⓑ·FR42.19) — 오류가 아니라 정상 판정이다."""
 
 
 def auto_orig_dirs(channel: str) -> dict:
@@ -351,6 +362,16 @@ def has_fresh_reject(channel: str, basename: str, rejects=None) -> bool:
     return entry.get("src_sha256") == _sha256(src)
 
 
+def has_none_reject(rejects: dict, vid: str) -> bool:
+    """무자막 영상의 첫 전사가 거부된 적이 있는가(FR42.19) — 키는 **영상 ID**, `sub_type="none"` 표식.
+
+    대조할 원본이 없어 해시 신선도는 없다. 이 기록은 state가 `none`인 동안만 읽히므로
+    재추출로 자막이 생기면 저절로 무효가 된다. 다시 시도하려면 `--video`로 지정하거나 항목을 지운다."""
+    entry = (rejects or {}).get(vid)
+    return (isinstance(entry, dict) and entry.get("rejected") in REJECT_REASONS
+            and entry.get("sub_type") == "none")
+
+
 def is_marker_dominant(channel: str, basename: str) -> bool:
     """원본 자동 자막이 표식 위주인가(FR42.18ⓐ) — 비율 ≥ `SPARSE_MARKER_RATIO`. 읽을 수 없으면 False."""
     try:
@@ -380,7 +401,13 @@ def forget_auto_orig(channel: str, basename: str) -> int:
             p.unlink()
             n += 1
     rejects = load_rejects(channel)
-    if rejects.pop(basename, None) is not None:
+    # basename 키(교체 거부) + 그 basename을 가진 영상 ID 키(무자막 첫 전사 거부, FR42.19)
+    gone = [k for k, v in rejects.items()
+            if k == basename or (isinstance(v, dict) and v.get("sub_type") == "none"
+                                 and v.get("basename") == basename)]
+    for k in gone:
+        rejects.pop(k, None)
+    if gone:
         _write_rejects(channel, rejects)
     return n
 
@@ -438,6 +465,7 @@ def select_targets(channel_cfg: dict, limit: int = DEFAULT_LIMIT, videos=None) -
     """대상 선정(FR42.2) — `[{vid, basename|None, mode}]`.
 
     ⓐ state `sub_type=none` → `primary`(무자막: 전사가 1차 자막이 된다)
+       단 이전 전사가 반복 환각으로 거부된 영상은 뺀다(FR42.19 — `videos` 명시는 건너뛴다)
     ⓐ′ `sub_type=auto`인데 **빈약 자동 자막**(`is_sparse_auto`) → `primary`(FR42.17) — basename 유지
        단 원본이 표식 위주이거나 신선한 거부 기록이 있으면 **대상에서 뺀다**(FR42.18 — 병합으로도 안 보낸다).
        `videos`(명시)는 이 제외를 건너뛰지만 저장 직전 반복 환각 관문은 그대로 받는다
@@ -467,6 +495,9 @@ def select_targets(channel_cfg: dict, limit: int = DEFAULT_LIMIT, videos=None) -
         st = st or {}
         sub = st.get("sub_type")
         if sub == "none":
+            if has_none_reject(rejects, vid):
+                log.info(f"  ⏭ {vid}: 무자막이지만 대상 제외(rejected) — 이전 전사가 반복 환각")
+                continue
             out.append({"vid": vid, "basename": None, "mode": "primary"})
         elif sub in MERGE_SUB_TYPES and st.get("basename"):
             if is_sparse_auto(name, st):
